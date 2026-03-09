@@ -36,9 +36,11 @@ void MatchingEngine::on_new_order(const NewOrder& msg) {
         msg.client_order_id, msg.price, msg.quantity,
         msg.side, msg.order_type, msg.time_in_force);
 
+#ifndef NDEBUG
     std::printf("[ENGINE] NewOrder coid=%lu price=%ld qty=%u → ex_oid=%u, %zu fills\n",
                 msg.client_order_id, msg.price, msg.quantity,
                 result.exchange_order_id, result.fills.size());
+#endif
 
     // Publish trades
     for (const auto& fill : result.fills) {
@@ -62,12 +64,16 @@ void MatchingEngine::on_new_order(const NewOrder& msg) {
 
 void MatchingEngine::on_cancel_order(const CancelOrder& msg) {
     auto& book = get_book(msg.symbol_id);
-    bool ok = book.cancel_order(static_cast<uint32_t>(msg.exchange_order_id));
+        bool ok = book.cancel_order(static_cast<uint32_t>(msg.exchange_order_id));
     if (ok) {
+#ifndef NDEBUG
         std::printf("[ENGINE] CancelOrder oid=%lu success\n", msg.exchange_order_id);
+#endif
         publish_book_update(book.build_snapshot());
     } else {
+#ifndef NDEBUG
         std::printf("[ENGINE] CancelOrder oid=%lu failed (not found)\n", msg.exchange_order_id);
+#endif
     }
 }
 
@@ -75,8 +81,10 @@ void MatchingEngine::on_modify_order(const ModifyOrder& msg) {
     auto& book = get_book(msg.symbol_id);
     auto [new_oid, fills] = book.modify_order(
         static_cast<uint32_t>(msg.exchange_order_id), msg.new_price, msg.new_quantity);
+#ifndef NDEBUG
     std::printf("[ENGINE] ModifyOrder oid=%lu → new_oid=%u, %zu new fills\n",
                 msg.exchange_order_id, new_oid, fills.size());
+#endif
 
     // Publish resulting trades
     for (const auto& fill : fills) {
@@ -229,7 +237,9 @@ void MatchingEngine::publish_trade(const TradeEvent& trade) {
 
     if (!mdp_queue_->try_push(msg)) {
         // In a real system you'd count the drop or block/spin
+#ifndef NDEBUG
         std::fprintf(stderr, "[ENGINE] WARNING: MDP queue full, dropping TradeEvent\n");
+#endif
     }
 }
 
@@ -241,7 +251,9 @@ void MatchingEngine::publish_book_update(const OrderBookUpdate& update) {
     std::memcpy(msg.payload, &update, sizeof(OrderBookUpdate));
 
     if (!mdp_queue_->try_push(msg)) {
+#ifndef NDEBUG
         std::fprintf(stderr, "[ENGINE] WARNING: MDP queue full, dropping BookUpdate\n");
+#endif
     }
 }
 

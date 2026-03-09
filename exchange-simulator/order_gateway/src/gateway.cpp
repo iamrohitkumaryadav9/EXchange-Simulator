@@ -142,8 +142,10 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
                 msg->client_order_id = masked_id;
                 
                 forward_to_engine(session.recv_buf.read_ptr(), msg_len);
+#ifndef NDEBUG
                 std::printf("[GATEWAY] Forwarded NewOrder coid=%lx (fd=%d)\n",
                             masked_id, client_fd);
+#endif
             }
             break;
         }
@@ -237,7 +239,9 @@ void Gateway::on_engine_data() {
 void Gateway::forward_to_engine(const void* msg, size_t len) {
     ssize_t sent = write(engine_fd_, msg, len);
     if (sent < 0) {
+#ifndef NDEBUG
         std::printf("[GATEWAY] Failed to forward to engine\n");
+#endif
     }
 }
 
