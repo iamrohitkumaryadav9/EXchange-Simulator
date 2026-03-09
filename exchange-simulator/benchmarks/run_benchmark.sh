@@ -73,10 +73,28 @@ run_tier2() {
     echo "  TIER 2: End-to-End Benchmark (${TRADERS} traders × ${ORDERS} orders)"
     echo "═══════════════════════════════════════════════════════════════════"
 
-    # Start matching engine
-    "${BUILD_DIR}/matching_engine/matching_engine" &
-    ENGINE_PID=$!
-    sleep 0.3
+    PERF_DATA="${BUILD_DIR}/perf_engine.data"
+    PERF_AVAILABLE=false
+
+    # Check if perf is available
+    if command -v perf &>/dev/null; then
+        PERF_AVAILABLE=true
+    else
+        echo "  [NOTE] 'perf' not found. Skipping CPU profiling."
+        echo "         Install with: sudo apt install linux-tools-$(uname -r)"
+    fi
+
+    # Start matching engine (with perf if available)
+    if $PERF_AVAILABLE; then
+        echo "  [PERF] Recording matching engine CPU profile..."
+        perf record -g -o "$PERF_DATA" -- \
+            "${BUILD_DIR}/matching_engine/matching_engine" &
+        ENGINE_PID=$!
+    else
+        "${BUILD_DIR}/matching_engine/matching_engine" &
+        ENGINE_PID=$!
+    fi
+    sleep 0.5
 
     # Start order gateway
     "${BUILD_DIR}/order_gateway/order_gateway" &
@@ -99,6 +117,18 @@ run_tier2() {
 
     cleanup
     trap - EXIT
+
+    # Generate perf report if profiling was active
+    if $PERF_AVAILABLE && [[ -f "$PERF_DATA" ]]; then
+        echo ""
+        echo "═══════════════════════════════════════════════════════════════════"
+        echo "  PERF REPORT: Matching Engine CPU Hot Functions"
+        echo "═══════════════════════════════════════════════════════════════════"
+        perf report -i "$PERF_DATA" --stdio --no-children \
+            --sort=overhead,sym --percent-limit=1.0 2>/dev/null | head -40
+        echo ""
+        echo "  Full report: perf report -i ${PERF_DATA}"
+    fi
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
