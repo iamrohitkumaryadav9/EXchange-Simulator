@@ -79,6 +79,11 @@ void TraderSession::run() {
                 recv_buf.commit(static_cast<size_t>(n));
 
                 while (size_t ms_len = recv_buf.next_msg_len()) {
+                    if (ms_len == SIZE_MAX) {
+                        close(fd);
+                        close(epoll_fd);
+                        return; // corrupted stream
+                    }
                     auto [hdr, valid] = Parser::peek_header(recv_buf.read_ptr(), recv_buf.readable());
                     if (valid && hdr.msg_type == static_cast<uint16_t>(MsgType::EXECUTION_REPORT)) {
                         auto rpt = Parser::parse<ExecutionReport>(recv_buf.read_ptr(), recv_buf.readable());
@@ -136,10 +141,10 @@ void TraderSession::run() {
                 }
 
                 if (sz > 0) {
-                    uint64_t t0 = clock_ns();
                     ssize_t sent = write(fd, send_io_buf, sz);
                     if (sent == static_cast<ssize_t>(sz)) {
-                        in_flight_times_[tracking_coid] = t0;
+                        // Timestamp AFTER write to exclude outbound syscall cost
+                        in_flight_times_[tracking_coid] = clock_ns();
                         orders_sent_++;
                     }
                 }

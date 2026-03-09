@@ -95,14 +95,14 @@ bool OrderBook::cancel_order(uint32_t exchange_order_idx) {
     return true;
 }
 
-std::vector<Fill> OrderBook::modify_order(uint32_t exchange_order_idx,
-                                          int64_t new_price,
-                                          uint32_t new_quantity)
+OrderBook::ModifyResult OrderBook::modify_order(uint32_t exchange_order_idx,
+                                                 int64_t new_price,
+                                                 uint32_t new_quantity)
 {
-    if (!pool_.is_valid(exchange_order_idx)) return {};
+    if (!pool_.is_valid(exchange_order_idx)) return {NULL_ORDER_IDX, {}};
 
     Order& o = pool_[exchange_order_idx];
-    if (o.leaves_qty() == 0) return {};
+    if (o.leaves_qty() == 0) return {NULL_ORDER_IDX, {}};
 
     // Clamp price bounds
     if (new_price < min_price_) new_price = min_price_;
@@ -124,7 +124,8 @@ std::vector<Fill> OrderBook::modify_order(uint32_t exchange_order_idx,
             loose_best_price(level_idx, o.side);
         }
 
-        return {}; // No new fills possible
+        // Priority retained — exchange_order_id is unchanged
+        return {exchange_order_idx, {}};
     }
 
     // Slow path: Cancel/Replace (lose priority)
@@ -133,8 +134,9 @@ std::vector<Fill> OrderBook::modify_order(uint32_t exchange_order_idx,
     cancel_order(exchange_order_idx);
 
     // Re-add to the book as a completely new order
-    return add_order(cid, new_price, new_quantity, s,
-                     OrderType::LIMIT, TimeInForce::GTC).fills;
+    auto result = add_order(cid, new_price, new_quantity, s,
+                            OrderType::LIMIT, TimeInForce::GTC);
+    return {result.exchange_order_id, std::move(result.fills)};
 }
 
 // ─── Internal Matching Engine Logic ─────────────────────────────────────────

@@ -248,14 +248,23 @@ public:
             std::memmove(buf_, buf_ + n, size_);
     }
 
+    // Maximum allowed message size (largest struct in our protocol)
+    static constexpr size_t MAX_MESSAGE_SIZE = 1024;
+
     // Check if a complete message is available.
     // Returns the message length, or 0 if incomplete.
+    // Returns SIZE_MAX if the stream is corrupted (caller should close connection).
     [[nodiscard]] size_t next_msg_len() const noexcept {
         if (size_ < sizeof(MessageHeader)) return 0;
         // Read msg_len from bytes [2..3] of the header
         uint16_t len;
         std::memcpy(&len, buf_ + offsetof(MessageHeader, msg_len),
                     sizeof(uint16_t));
+
+        // DEFENSE: reject malformed lengths that would corrupt the stream
+        if (len < sizeof(MessageHeader) || len > MAX_MESSAGE_SIZE) [[unlikely]]
+            return SIZE_MAX;  // Signal protocol violation
+
         return (size_ >= len) ? len : 0;
     }
 

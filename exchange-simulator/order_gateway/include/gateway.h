@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <unordered_map>
 #include <messages.h>
 #include <serialization.h>
 
@@ -16,6 +17,10 @@ struct ClientSession {
     uint64_t next_seq;
     bool     logged_in;
     TcpRecvBuffer recv_buf;
+
+    // Preserve full original client_order_id through bitmask routing.
+    // Key = lower 32 bits (routed via engine), Value = original full 64-bit ID.
+    std::unordered_map<uint32_t, uint64_t> original_ids;
 
     ClientSession() : fd(-1), client_id(0), next_seq(1), logged_in(false) {}
 };

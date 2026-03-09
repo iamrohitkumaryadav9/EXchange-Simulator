@@ -73,10 +73,10 @@ void MatchingEngine::on_cancel_order(const CancelOrder& msg) {
 
 void MatchingEngine::on_modify_order(const ModifyOrder& msg) {
     auto& book = get_book(msg.symbol_id);
-    auto fills = book.modify_order(
+    auto [new_oid, fills] = book.modify_order(
         static_cast<uint32_t>(msg.exchange_order_id), msg.new_price, msg.new_quantity);
-    std::printf("[ENGINE] ModifyOrder oid=%lu → %zu new fills\n",
-                msg.exchange_order_id, fills.size());
+    std::printf("[ENGINE] ModifyOrder oid=%lu → new_oid=%u, %zu new fills\n",
+                msg.exchange_order_id, new_oid, fills.size());
 
     // Publish resulting trades
     for (const auto& fill : fills) {
@@ -156,6 +156,15 @@ void MatchingEngine::run(const char* gateway_socket_path) {
 
                 // Parse and dispatch framed messages
                 while (size_t msg_len = recv_buf.next_msg_len()) {
+                    // Protocol violation — corrupted stream
+                    if (msg_len == SIZE_MAX) {
+                        std::printf("[ENGINE] Protocol violation from gw fd=%d, disconnecting\n", fd);
+                        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+                        close(fd);
+                        gateway_sessions_.erase(fd);
+                        break;
+                    }
+
                     auto [hdr, valid] = Parser::peek_header(recv_buf.read_ptr(), recv_buf.readable());
                     if (!valid) break;
 

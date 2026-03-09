@@ -115,6 +115,15 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
     // Process all complete messages in the buffer
     while (size_t msg_len = session.recv_buf.next_msg_len()) {
+        // Protocol violation — corrupted stream
+        if (msg_len == SIZE_MAX) {
+            std::printf("[GATEWAY] Protocol violation from fd=%d, disconnecting\n", client_fd);
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, nullptr);
+            close(client_fd);
+            session.fd = -1;
+            return;
+        }
+
         auto [hdr, valid] = Parser::peek_header(
             session.recv_buf.read_ptr(), session.recv_buf.readable());
         if (!valid) break;
@@ -124,9 +133,12 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
             auto msg = Parser::parse<NewOrder>(
                 session.recv_buf.read_ptr(), session.recv_buf.readable());
             if (msg && validate_new_order(*msg)) {
+                // Save full original ID before bitmask mutation
+                uint32_t lower = static_cast<uint32_t>(msg->client_order_id & 0xFFFFFFFF);
+                session.original_ids[lower] = msg->client_order_id;
+
                 // Apply O(1) Bitmask Routing
-                uint64_t masked_id = (static_cast<uint64_t>(client_fd) << 32) |
-                                     (msg->client_order_id & 0xFFFFFFFF);
+                uint64_t masked_id = (static_cast<uint64_t>(client_fd) << 32) | lower;
                 msg->client_order_id = masked_id;
                 
                 forward_to_engine(session.recv_buf.read_ptr(), msg_len);
@@ -139,9 +151,9 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
             auto msg = Parser::parse<CancelOrder>(
                 session.recv_buf.read_ptr(), session.recv_buf.readable());
             if (msg && validate_cancel(*msg)) {
-                // Apply O(1) Bitmask Routing
-                msg->client_order_id = (static_cast<uint64_t>(client_fd) << 32) |
-                                       (msg->client_order_id & 0xFFFFFFFF);
+                uint32_t lower = static_cast<uint32_t>(msg->client_order_id & 0xFFFFFFFF);
+                session.original_ids[lower] = msg->client_order_id;
+                msg->client_order_id = (static_cast<uint64_t>(client_fd) << 32) | lower;
                 forward_to_engine(session.recv_buf.read_ptr(), msg_len);
             }
             break;
@@ -150,9 +162,9 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
             auto msg = Parser::parse<ModifyOrder>(
                 session.recv_buf.read_ptr(), session.recv_buf.readable());
             if (msg && validate_modify(*msg)) {
-                // Apply O(1) Bitmask Routing
-                msg->client_order_id = (static_cast<uint64_t>(client_fd) << 32) |
-                                       (msg->client_order_id & 0xFFFFFFFF);
+                uint32_t lower = static_cast<uint32_t>(msg->client_order_id & 0xFFFFFFFF);
+                session.original_ids[lower] = msg->client_order_id;
+                msg->client_order_id = (static_cast<uint64_t>(client_fd) << 32) | lower;
                 forward_to_engine(session.recv_buf.read_ptr(), msg_len);
             }
             break;
@@ -182,6 +194,13 @@ void Gateway::on_engine_data() {
 
     // Process all complete messages framed from the UNIX stream
     while (size_t msg_len = engine_recv_buf_.next_msg_len()) {
+        // Protocol violation — corrupted stream from engine
+        if (msg_len == SIZE_MAX) {
+            std::printf("[GATEWAY] Protocol violation from engine, resetting buffer\n");
+            running_ = false;
+            return;
+        }
+
         auto msg = Parser::parse<ExecutionReport>(
             engine_recv_buf_.read_ptr(), engine_recv_buf_.readable());
 
@@ -189,11 +208,18 @@ void Gateway::on_engine_data() {
             // Unpack O(1) Bitmask Route
             uint64_t masked_id = msg->client_order_id;
             int client_fd = static_cast<int>(masked_id >> 32);
-            msg->client_order_id = masked_id & 0xFFFFFFFF; // Restore original ID
+            uint32_t lower = static_cast<uint32_t>(masked_id & 0xFFFFFFFF);
 
-            // Validate session is still active
+            // Restore FULL original client_order_id (Option A)
             if (static_cast<size_t>(client_fd) < sessions_.size() &&
                 sessions_[client_fd].fd == client_fd) {
+                auto id_it = sessions_[client_fd].original_ids.find(lower);
+                if (id_it != sessions_[client_fd].original_ids.end()) {
+                    msg->client_order_id = id_it->second;  // Full original ID
+                    sessions_[client_fd].original_ids.erase(id_it);
+                } else {
+                    msg->client_order_id = lower;  // Fallback
+                }
                 
                 ssize_t sent = write(client_fd, engine_recv_buf_.read_ptr(), msg_len);
                 if (sent < 0) {

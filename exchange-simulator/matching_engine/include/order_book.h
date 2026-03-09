@@ -115,6 +115,12 @@ public:
         std::vector<Fill> fills;
     };
 
+    // Context used when modifying an order (cancel/replace returns new ID)
+    struct ModifyResult {
+        uint32_t new_exchange_order_id;  // NULL_ORDER_IDX if unchanged
+        std::vector<Fill> fills;
+    };
+
     // 1. Add order (executes crossing orders + rests remaining quantity)
     AddResult add_order(uint64_t client_id, int64_t price, uint32_t quantity,
                         Side side, OrderType type, TimeInForce tif);
@@ -124,8 +130,9 @@ public:
 
     // 3. Modify an existing order. Retains queue priority if price matches
     //    and quantity decreases. Otherwise drops priority (Cancel/Replace).
-    std::vector<Fill> modify_order(uint32_t exchange_order_id,
-                                   int64_t new_price, uint32_t new_quantity);
+    //    Returns the new exchange_order_id so the gateway can update its mapping.
+    ModifyResult modify_order(uint32_t exchange_order_id,
+                              int64_t new_price, uint32_t new_quantity);
 
     // ─── Accessors ──────────────────────────────────────────────────────
     [[nodiscard]] uint32_t symbol_id() const noexcept { return symbol_id_; }
