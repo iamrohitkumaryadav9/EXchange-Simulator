@@ -21,9 +21,10 @@ BUILD_DIR="${PROJECT_DIR}/build"
 
 # ─── Defaults ────────────────────────────────────────────────────────────────
 TIER="all"
-ORDERS=1000000
+ORDERS=100000
 TRADERS=32
 GATEWAY_PORT=9001
+ENGINE_SOCK="/tmp/exchange_engine.sock"
 
 # ─── Parse arguments ────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -45,12 +46,53 @@ cmake -DCMAKE_BUILD_TYPE=Release .. > /dev/null 2>&1
 make -j"$(nproc)" bench_orderbook matching_engine order_gateway trader_client market_data_publisher 2>&1 | tail -5
 
 # ─── Cleanup function ───────────────────────────────────────────────────────
+ENGINE_PID=""
+GATEWAY_PID=""
+MDP_PID=""
+
 cleanup() {
     echo ""
     echo "[CLEANUP] Stopping all exchange processes..."
-    kill "$ENGINE_PID" "$GATEWAY_PID" "$MDP_PID" 2>/dev/null || true
-    rm -f /tmp/exchange_engine.sock
+    [[ -n "$ENGINE_PID"  ]] && kill "$ENGINE_PID"  2>/dev/null || true
+    [[ -n "$GATEWAY_PID" ]] && kill "$GATEWAY_PID" 2>/dev/null || true
+    [[ -n "$MDP_PID"     ]] && kill "$MDP_PID"     2>/dev/null || true
+    rm -f "$ENGINE_SOCK"
     wait 2>/dev/null || true
+    ENGINE_PID=""
+    GATEWAY_PID=""
+    MDP_PID=""
+}
+
+# ─── Wait for engine socket to appear ────────────────────────────────────────
+wait_for_engine() {
+    local max_wait=10
+    local waited=0
+    echo "  Waiting for engine socket..."
+    while [[ ! -S "$ENGINE_SOCK" ]]; do
+        sleep 0.2
+        waited=$((waited + 1))
+        if [[ $waited -ge $((max_wait * 5)) ]]; then
+            echo "  ERROR: Engine failed to create socket after ${max_wait}s"
+            return 1
+        fi
+    done
+    echo "  Engine ready."
+}
+
+# ─── Wait for gateway TCP port ──────────────────────────────────────────────
+wait_for_gateway() {
+    local max_wait=10
+    local waited=0
+    echo "  Waiting for gateway port ${GATEWAY_PORT}..."
+    while ! ss -tln 2>/dev/null | grep -q ":${GATEWAY_PORT} "; do
+        sleep 0.2
+        waited=$((waited + 1))
+        if [[ $waited -ge $((max_wait * 5)) ]]; then
+            echo "  ERROR: Gateway failed to listen after ${max_wait}s"
+            return 1
+        fi
+    done
+    echo "  Gateway ready."
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -65,27 +107,18 @@ run_tier1() {
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
-#  TIER 2: End-to-End System Benchmark
+#  Helper: Start exchange infrastructure
 # ═════════════════════════════════════════════════════════════════════════════
-run_tier2() {
-    echo ""
-    echo "═══════════════════════════════════════════════════════════════════"
-    echo "  TIER 2: End-to-End Benchmark (${TRADERS} traders × ${ORDERS} orders)"
-    echo "═══════════════════════════════════════════════════════════════════"
+start_exchange() {
+    local use_perf="${1:-false}"
+
+    # Clean stale socket
+    rm -f "$ENGINE_SOCK"
 
     PERF_DATA="${BUILD_DIR}/perf_engine.data"
-    PERF_AVAILABLE=false
 
-    # Check if perf is available
-    if command -v perf &>/dev/null; then
-        PERF_AVAILABLE=true
-    else
-        echo "  [NOTE] 'perf' not found. Skipping CPU profiling."
-        echo "         Install with: sudo apt install linux-tools-$(uname -r)"
-    fi
-
-    # Start matching engine (with perf if available)
-    if $PERF_AVAILABLE; then
+    # Start matching engine
+    if $use_perf; then
         echo "  [PERF] Recording matching engine CPU profile..."
         perf record -g -o "$PERF_DATA" -- \
             "${BUILD_DIR}/matching_engine/matching_engine" &
@@ -94,19 +127,50 @@ run_tier2() {
         "${BUILD_DIR}/matching_engine/matching_engine" &
         ENGINE_PID=$!
     fi
-    sleep 0.5
+
+    # Wait until engine socket exists
+    wait_for_engine || { cleanup; return 1; }
 
     # Start order gateway
     "${BUILD_DIR}/order_gateway/order_gateway" &
     GATEWAY_PID=$!
-    sleep 0.3
+
+    # Wait until gateway is listening
+    wait_for_gateway || { cleanup; return 1; }
 
     # Start market data publisher
     "${BUILD_DIR}/market_data_publisher/market_data_publisher" &
     MDP_PID=$!
     sleep 0.3
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TIER 2: End-to-End System Benchmark
+# ═════════════════════════════════════════════════════════════════════════════
+run_tier2() {
+    echo ""
+    echo "═══════════════════════════════════════════════════════════════════"
+    echo "  TIER 2: End-to-End Benchmark (${TRADERS} traders × ${ORDERS} orders)"
+    echo "═══════════════════════════════════════════════════════════════════"
+
+    PERF_AVAILABLE=false
+    PERF_DATA="${BUILD_DIR}/perf_engine.data"
+
+    # Check if perf is available AND has permission
+    if command -v perf &>/dev/null; then
+        if perf stat -- true 2>/dev/null; then
+            PERF_AVAILABLE=true
+        else
+            echo "  [NOTE] 'perf' lacks permission (paranoid=$(cat /proc/sys/kernel/perf_event_paranoid))."
+            echo "         To enable: sudo sysctl -w kernel.perf_event_paranoid=-1"
+        fi
+    else
+        echo "  [NOTE] 'perf' not found. Install: sudo apt install linux-tools-$(uname -r)"
+    fi
 
     trap cleanup EXIT
+
+    start_exchange "$PERF_AVAILABLE" || return 1
 
     # Run trader client
     "${BUILD_DIR}/trader_client/trader_client" \
@@ -144,19 +208,8 @@ run_tier3() {
     for T in 1 4 16 32 64 128; do
         echo "--- ${T} traders × ${ORDERS} orders ---"
 
-        "${BUILD_DIR}/matching_engine/matching_engine" &
-        ENGINE_PID=$!
-        sleep 0.3
-
-        "${BUILD_DIR}/order_gateway/order_gateway" &
-        GATEWAY_PID=$!
-        sleep 0.3
-
-        "${BUILD_DIR}/market_data_publisher/market_data_publisher" &
-        MDP_PID=$!
-        sleep 0.3
-
         trap cleanup EXIT
+        start_exchange false || continue
 
         "${BUILD_DIR}/trader_client/trader_client" \
             --gateway-ip 127.0.0.1 \
