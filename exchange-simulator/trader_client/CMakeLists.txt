@@ -1,7 +1,8 @@
 # ─── trader_client executable ────────────────────────────────────────────────
 add_executable(trader_client
     src/main.cpp
-    src/client.cpp
+    src/order_generator.cpp
+    src/trader_session.cpp
 )
 
 target_include_directories(trader_client
