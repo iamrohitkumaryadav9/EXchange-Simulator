@@ -258,6 +258,23 @@ static_assert(sizeof(OrderBookUpdate) == 348);
 static_assert(std::is_trivially_copyable_v<OrderBookUpdate>);
 
 // ============================================================================
+//  MDMessage — Generic IPC container for SPSC queue to Market Data Publisher
+// ============================================================================
+//
+//  Wire layout (360 bytes):
+//  Supports up to the size of OrderBookUpdate.
+//
+#pragma pack(push, 1)
+struct MDMessage {
+    uint64_t seq_num;
+    uint16_t length;
+    uint8_t  payload[350]; // Size of OrderBookUpdate (348) + 2 for alignment
+};
+static_assert(sizeof(MDMessage) == 360);
+static_assert(std::is_trivially_copyable_v<MDMessage>);
+#pragma pack(pop)
+
+// ============================================================================
 //  EXECUTION_REPORT — Engine response routed through Gateway to Client
 // ============================================================================
 
