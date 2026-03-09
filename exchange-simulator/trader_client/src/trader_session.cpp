@@ -55,6 +55,8 @@ void TraderSession::run() {
     uint64_t next_coid = (static_cast<uint64_t>(client_id_) << 32) + 1;
     alignas(64) uint8_t send_io_buf[256];
 
+    int empty_epoll_count = 0;
+
     while (orders_sent_ < total_orders_ || in_flight_times_.size() > 0) {
         epoll_event events[2];
         
@@ -62,8 +64,12 @@ void TraderSession::run() {
         int nfds = epoll_wait(epoll_fd, events, 2, 10);
 
         if (nfds == 0 && orders_sent_ >= total_orders_) {
-            // Unacknowledged stragglers? Break to prevent infinite hang in tests
-            break;
+            empty_epoll_count++;
+            if (empty_epoll_count > 100) { // 100 * 10ms = 1s timeout
+                break;
+            }
+        } else if (nfds > 0) {
+            empty_epoll_count = 0;
         }
 
         for (int i = 0; i < nfds; ++i) {

@@ -50,6 +50,12 @@ ENGINE_PID=""
 GATEWAY_PID=""
 MDP_PID=""
 
+# Kill any orphaned processes from previous runs
+pkill -9 -f "matching_engine" 2>/dev/null || true
+pkill -9 -f "order_gateway" 2>/dev/null || true
+pkill -9 -f "market_data_publisher" 2>/dev/null || true
+sleep 0.5
+
 cleanup() {
     echo ""
     echo "[CLEANUP] Stopping all exchange processes..."
