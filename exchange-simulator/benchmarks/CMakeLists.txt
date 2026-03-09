@@ -1,0 +1,14 @@
+# ─── benchmarks ──────────────────────────────────────────────────────────────
+
+# Micro-benchmark: isolated order book hot path
+add_executable(bench_orderbook
+    bench_orderbook.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+
+target_include_directories(bench_orderbook PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_orderbook PRIVATE pthread)
