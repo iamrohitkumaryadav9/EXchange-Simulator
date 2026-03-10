@@ -15,6 +15,8 @@ namespace exchange {
 
 Gateway::Gateway() = default;
 
+static uint32_t NEXT_SESSION_ID = 1;
+
 void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
 
     std::printf("[GATEWAY] Starting on port %u, engine at %s\n",
@@ -31,7 +33,6 @@ void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
     epoll_event ev{};
     ev.events  = EPOLLIN;
     ev.data.fd = listen_fd;
-
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev);
 
     ev.data.fd = engine_fd_;
@@ -58,38 +59,28 @@ void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
                 on_engine_data(epoll_fd);
             }
             else {
-                if (events[i].events & EPOLLIN) {
+
+                if (events[i].events & EPOLLIN)
                     on_client_data(epoll_fd, fd);
-                }
-                if (events[i].events & EPOLLOUT) {
+
+                if (events[i].events & EPOLLOUT)
                     flush_client(epoll_fd, fd);
-                }
             }
         }
     }
-
-    for (auto& s : sessions_) {
-        if (s.fd != -1) close(s.fd);
-    }
-
-    close(engine_fd_);
-    close(epoll_fd);
-    close(listen_fd);
-
-    std::printf("[GATEWAY] Stopped.\n");
 }
 
 void Gateway::on_client_connect(int epoll_fd, int listen_fd) {
 
-    sockaddr_in client_addr{};
-    socklen_t addr_len = sizeof(client_addr);
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
 
-    int client_fd = accept(
-        listen_fd,
-        reinterpret_cast<sockaddr*>(&client_addr),
-        &addr_len);
+    int client_fd = accept(listen_fd,
+                           reinterpret_cast<sockaddr*>(&addr),
+                           &len);
 
-    if (client_fd < 0) return;
+    if (client_fd < 0)
+        return;
 
     set_nonblocking(client_fd);
     set_tcp_nodelay(client_fd);
@@ -100,46 +91,34 @@ void Gateway::on_client_connect(int epoll_fd, int listen_fd) {
 
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
 
-    if (static_cast<size_t>(client_fd) >= sessions_.size()) {
+    if (client_fd >= (int)sessions_.size())
         sessions_.resize(client_fd + 1);
-    }
 
     sessions_[client_fd] = ClientSession{};
     sessions_[client_fd].fd = client_fd;
+    sessions_[client_fd].session_id = NEXT_SESSION_ID++;
 
-    std::printf("[GATEWAY] Client connected (fd=%d)\n", client_fd);
+    std::printf("[GATEWAY] Client connected (fd=%d session=%u)\n",
+                client_fd,
+                sessions_[client_fd].session_id);
 }
 
 void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
-    if (static_cast<size_t>(client_fd) >= sessions_.size() ||
-        sessions_[client_fd].fd == -1)
+    if (client_fd >= (int)sessions_.size())
         return;
 
     auto& session = sessions_[client_fd];
 
-    ssize_t n = read(
-        client_fd,
-        session.recv_buf.write_ptr(),
-        session.recv_buf.write_avail());
+    ssize_t n =
+        read(client_fd,
+             session.recv_buf.write_ptr(),
+             session.recv_buf.write_avail());
 
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return;
-    }
-
-    if (n <= 0) {
-
-        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, nullptr);
-        close(client_fd);
-        session.fd = -1;
-
-        std::printf("[GATEWAY] Client disconnected (fd=%d)\n", client_fd);
-
+    if (n <= 0)
         return;
-    }
 
-    session.recv_buf.commit(static_cast<size_t>(n));
+    session.recv_buf.commit(n);
 
     while (true) {
 
@@ -148,27 +127,16 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
         if (msg_len == 0)
             break;
 
-        if (msg_len == SIZE_MAX) {
-
-            std::printf("[GATEWAY] Protocol violation from fd=%d\n",
-                        client_fd);
-
-            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, nullptr);
-            close(client_fd);
-            session.fd = -1;
-            return;
-        }
-
         auto [hdr, valid] =
             Parser::peek_header(
                 session.recv_buf.read_ptr(),
                 session.recv_buf.readable());
 
-        if (!valid) break;
+        if (!valid)
+            break;
 
-        switch (static_cast<MsgType>(hdr.msg_type)) {
-
-        case MsgType::NEW_ORDER: {
+        if (hdr.msg_type ==
+            static_cast<uint16_t>(MsgType::NEW_ORDER)) {
 
             printf("[GATEWAY] Received NEW_ORDER\n");
 
@@ -188,7 +156,8 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
                     msg->client_order_id;
 
                 uint64_t masked =
-                    (static_cast<uint64_t>(client_fd) << 32) | lower;
+                    (static_cast<uint64_t>(session.session_id) << 32)
+                    | lower;
 
                 msg->client_order_id = masked;
 
@@ -196,16 +165,6 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
                     session.recv_buf.read_ptr(),
                     msg_len);
             }
-
-            break;
-        }
-
-        case MsgType::CANCEL_ORDER:
-        case MsgType::MODIFY_ORDER:
-            break;
-
-        default:
-            break;
         }
 
         session.recv_buf.consume(msg_len);
@@ -214,24 +173,15 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
 void Gateway::on_engine_data(int epoll_fd) {
 
-    ssize_t n = read(
-        engine_fd_,
-        engine_recv_buf_.write_ptr(),
-        engine_recv_buf_.write_avail());
+    ssize_t n =
+        read(engine_fd_,
+             engine_recv_buf_.write_ptr(),
+             engine_recv_buf_.write_avail());
 
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return;
-    }
-
-    if (n <= 0) {
-
-        std::printf("[GATEWAY] Engine disconnected\n");
-        running_ = false;
+    if (n <= 0)
         return;
-    }
 
-    engine_recv_buf_.commit(static_cast<size_t>(n));
+    engine_recv_buf_.commit(n);
 
     while (true) {
 
@@ -239,13 +189,6 @@ void Gateway::on_engine_data(int epoll_fd) {
 
         if (msg_len == 0)
             break;
-
-        if (msg_len == SIZE_MAX) {
-
-            std::printf("[GATEWAY] Engine protocol violation\n");
-            running_ = false;
-            return;
-        }
 
         auto msg =
             Parser::parse<ExecutionReport>(
@@ -258,26 +201,35 @@ void Gateway::on_engine_data(int epoll_fd) {
 
             uint64_t masked = msg->client_order_id;
 
-            int client_fd =
-                static_cast<int>(masked >> 32);
+            uint32_t session_id =
+                static_cast<uint32_t>(masked >> 32);
 
             uint32_t lower =
                 static_cast<uint32_t>(masked);
 
-            if (static_cast<size_t>(client_fd) < sessions_.size() &&
-                sessions_[client_fd].fd == client_fd) {
+            int client_fd = -1;
+
+            for (auto& s : sessions_) {
+                if (s.session_id == session_id) {
+                    client_fd = s.fd;
+                    break;
+                }
+            }
+
+            if (client_fd != -1) {
+
+                auto& session = sessions_[client_fd];
 
                 auto it =
-                    sessions_[client_fd]
-                        .original_ids.find(lower);
+                    session.original_ids.find(lower);
 
-                uint64_t restored = lower;
+                uint64_t restored =
+                    (it != session.original_ids.end())
+                    ? it->second
+                    : lower;
 
-                if (it != sessions_[client_fd].original_ids.end()) {
-
-                    restored = it->second;
-                    sessions_[client_fd].original_ids.erase(it);
-                }
+                if (it != session.original_ids.end())
+                    session.original_ids.erase(it);
 
                 alignas(64) uint8_t send_buf[256];
 
@@ -294,7 +246,10 @@ void Gateway::on_engine_data(int epoll_fd) {
                 printf("[GATEWAY] Forwarding execution report to client fd=%d\n",
                        client_fd);
 
-                enqueue_send(epoll_fd, client_fd, send_buf, msg_len);
+                enqueue_send(epoll_fd,
+                             client_fd,
+                             send_buf,
+                             msg_len);
             }
         }
 
@@ -302,15 +257,16 @@ void Gateway::on_engine_data(int epoll_fd) {
     }
 }
 
-void Gateway::enqueue_send(int epoll_fd, int client_fd, const void* data, size_t len) {
-
-    if (static_cast<size_t>(client_fd) >= sessions_.size() ||
-        sessions_[client_fd].fd == -1)
-        return;
+void Gateway::enqueue_send(int epoll_fd,
+                           int client_fd,
+                           const void* data,
+                           size_t len) {
 
     auto& session = sessions_[client_fd];
 
-    const uint8_t* p = static_cast<const uint8_t*>(data);
+    const uint8_t* p =
+        static_cast<const uint8_t*>(data);
+
     session.send_queue.emplace_back(p, p + len);
 
     flush_client(epoll_fd, client_fd);
@@ -318,62 +274,37 @@ void Gateway::enqueue_send(int epoll_fd, int client_fd, const void* data, size_t
 
 void Gateway::flush_client(int epoll_fd, int client_fd) {
 
-    if (static_cast<size_t>(client_fd) >= sessions_.size() ||
-        sessions_[client_fd].fd == -1)
-        return;
-
     auto& session = sessions_[client_fd];
 
     while (!session.send_queue.empty()) {
 
         auto& msg = session.send_queue.front();
 
-        ssize_t sent = write(client_fd, msg.data(), msg.size());
+        ssize_t sent =
+            write(client_fd,
+                  msg.data(),
+                  msg.size());
 
-        if (sent < 0) {
+        if (sent < 0)
+            return;
 
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if ((size_t)sent < msg.size()) {
 
-                epoll_event ev{};
-                ev.events = EPOLLIN | EPOLLOUT;
-                ev.data.fd = client_fd;
-                epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client_fd, &ev);
-                return;
+            msg.erase(msg.begin(),
+                      msg.begin() + sent);
 
-            } else {
-
-                epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, nullptr);
-                close(client_fd);
-                session.fd = -1;
-                return;
-            }
-        }
-
-        else if (static_cast<size_t>(sent) < msg.size()) {
-
-            msg.erase(msg.begin(), msg.begin() + sent);
-
-            epoll_event ev{};
-            ev.events = EPOLLIN | EPOLLOUT;
-            ev.data.fd = client_fd;
-            epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client_fd, &ev);
             return;
         }
 
-        else {
-            session.send_queue.pop_front();
-        }
+        session.send_queue.pop_front();
     }
-
-    epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.fd = client_fd;
-    epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client_fd, &ev);
 }
 
-void Gateway::forward_to_engine(const void* msg, size_t len) {
+void Gateway::forward_to_engine(const void* msg,
+                                size_t len) {
 
-    ssize_t sent = write(engine_fd_, msg, len);
+    ssize_t sent =
+        write(engine_fd_, msg, len);
 
     if (sent < 0)
         printf("[GATEWAY] ENGINE WRITE FAILED errno=%d\n", errno);

@@ -14,6 +14,7 @@ namespace exchange {
 
 struct ClientSession {
     int      fd;
+    uint32_t session_id;
     uint32_t client_id;
     uint64_t next_seq;
     bool     logged_in;
@@ -25,7 +26,7 @@ struct ClientSession {
 
     std::deque<std::vector<uint8_t>> send_queue;
 
-    ClientSession() : fd(-1), client_id(0), next_seq(1), logged_in(false) {}
+    ClientSession() : fd(-1), session_id(0), client_id(0), next_seq(1), logged_in(false) {}
 };
 
 class Gateway {

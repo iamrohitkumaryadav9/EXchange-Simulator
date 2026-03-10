@@ -42,7 +42,6 @@ void TraderSession::run() {
         return;
     }
 
-    // set_nonblocking(fd);
     set_tcp_nodelay(fd);
 
     int epoll_fd = epoll_create1(0);
@@ -50,6 +49,7 @@ void TraderSession::run() {
     epoll_event ev{};
     ev.events = EPOLLIN | EPOLLOUT;
     ev.data.fd = fd;
+
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
 
     OrderGenerator gen(1, 100'00000000LL, client_id_ ^ 0xDEADBEEF);
@@ -64,7 +64,8 @@ void TraderSession::run() {
            !in_flight_times_.empty()) {
 
         epoll_event events[4];
-        int nfds = epoll_wait(epoll_fd, events, 4, 0);
+
+        int nfds = epoll_wait(epoll_fd, events, 4, -1);
 
         for (int i = 0; i < nfds; ++i) {
 
@@ -81,12 +82,17 @@ void TraderSession::run() {
                          recv_buf.write_ptr(),
                          recv_buf.write_avail());
 
-                if (n <= 0) continue;
+                if (n <= 0)
+                    continue;
 
                 recv_buf.commit(static_cast<size_t>(n));
 
-                while (size_t msg_len =
-                           recv_buf.next_msg_len()) {
+                while (true) {
+
+                    size_t msg_len = recv_buf.next_msg_len();
+
+                    if (msg_len == 0)
+                        break;
 
                     if (msg_len == SIZE_MAX)
                         return;
@@ -96,11 +102,11 @@ void TraderSession::run() {
                             recv_buf.read_ptr(),
                             recv_buf.readable());
 
-                    if (!valid) break;
+                    if (!valid)
+                        break;
 
                     if (hdr.msg_type ==
-                        static_cast<uint16_t>(
-                            MsgType::EXECUTION_REPORT)) {
+                        static_cast<uint16_t>(MsgType::EXECUTION_REPORT)) {
 
                         auto rpt =
                             Parser::parse<ExecutionReport>(
@@ -122,11 +128,16 @@ void TraderSession::run() {
                                 latency_.record(
                                     now - it->second);
 
-                                in_flight_times_.erase(it);
+                                // Only remove when lifecycle ends
+                                if (rpt->exec_type == ExecType::NEW ||
+                                    rpt->exec_type == ExecType::REJECTED ||
+                                    rpt->exec_type == ExecType::CANCELED)
+                                {
+                                    in_flight_times_.erase(it);
+                                }
                             }
 
-                            if (rpt->exec_type ==
-                                ExecType::NEW) {
+                            if (rpt->exec_type == ExecType::NEW) {
 
                                 resting_orders_.push_back(
                                     rpt->exchange_order_id);
@@ -210,7 +221,9 @@ void TraderSession::run() {
 
                     if (sent == static_cast<ssize_t>(sz)) {
 
-                        printf("[TRADER %u] Sent order %lu\n", client_id_, tracking_coid);
+                        printf("[TRADER %u] Sent order %lu\n",
+                               client_id_,
+                               tracking_coid);
 
                         in_flight_times_[tracking_coid] =
                             clock_ns();
@@ -227,4 +240,3 @@ void TraderSession::run() {
 }
 
 } // namespace exchange
-
