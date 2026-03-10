@@ -98,6 +98,12 @@ inline void set_reuse_addr(int fd) {
         throw std::runtime_error("listen(UNIX) failed");
 
     set_nonblocking(fd);
+
+    // Provide 16MB IPC buffers for extreme micro-burst benchmarking
+    int buf_size = 16 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
     return fd;
 }
 
@@ -113,6 +119,12 @@ inline void set_reuse_addr(int fd) {
         throw std::runtime_error("connect(UNIX) failed to " + std::string(path));
 
     set_nonblocking(fd);
+
+    // Provide 16MB IPC buffers for extreme micro-burst benchmarking
+    int buf_size = 16 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
     return fd;
 }
 

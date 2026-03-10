@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <messages.h>
 #include <serialization.h>
+#include <deque>
 
 namespace exchange {
 
@@ -21,6 +22,8 @@ struct ClientSession {
     // Preserve full original client_order_id through bitmask routing.
     // Key = lower 32 bits (routed via engine), Value = original full 64-bit ID.
     std::unordered_map<uint32_t, uint64_t> original_ids;
+
+    std::deque<std::vector<uint8_t>> send_queue;
 
     ClientSession() : fd(-1), client_id(0), next_seq(1), logged_in(false) {}
 };
@@ -51,10 +54,16 @@ private:
     void on_client_data(int epoll_fd, int client_fd);
 
     // Handle data from the engine
-    void on_engine_data();
+    void on_engine_data(int epoll_fd);
 
     // Forward validated order to engine
     void forward_to_engine(const void* msg, size_t len);
+
+    // Enqueue message to client send queue
+    void enqueue_send(int epoll_fd, int client_fd, const void* data, size_t len);
+
+    // Flush pending messages to client
+    void flush_client(int epoll_fd, int client_fd);
 
     // Validation
     bool validate_new_order(const NewOrder& msg);

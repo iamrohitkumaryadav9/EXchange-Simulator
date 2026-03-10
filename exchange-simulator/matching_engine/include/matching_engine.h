@@ -18,9 +18,9 @@ public:
     MatchingEngine();
 
     // Process an incoming order message from the gateway
-    void on_new_order(const NewOrder& msg);
-    void on_cancel_order(const CancelOrder& msg);
-    void on_modify_order(const ModifyOrder& msg);
+    void on_new_order(int gw_fd, const NewOrder& msg);
+    void on_cancel_order(int gw_fd, const CancelOrder& msg);
+    void on_modify_order(int gw_fd, const ModifyOrder& msg);
 
     // Run the engine event loop (blocking)
     void run(const char* gateway_socket_path);
@@ -44,7 +44,7 @@ private:
     OrderBook& get_book(uint32_t symbol_id);
 
     // Send execution report back to gateway
-    void send_exec_report(int fd, const ExecutionReport& rpt);
+    void send_exec_report(int fd, ExecutionReport rpt);
 
     // Publish trade/book update to market data publisher
     void publish_trade(const TradeEvent& trade);
