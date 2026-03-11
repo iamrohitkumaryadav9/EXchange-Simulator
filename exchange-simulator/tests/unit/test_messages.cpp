@@ -4,6 +4,7 @@
 
 #include <messages.h>
 #include <serialization.h>
+#include <ipc_queue.h>
 #include <cstdio>
 #include <cassert>
 #include <cstring>
@@ -30,6 +31,20 @@ void test_struct_sizes() {
     assert(sizeof(Heartbeat)       == 20);
     assert(sizeof(Logon)           == 28);
     assert(sizeof(Logout)          == 24);
+}
+
+// ─── Test: struct alignment meets MSG_ALIGN requirement ─────────────────────
+void test_struct_alignment() {
+    assert(alignof(MessageHeader)   >= MSG_ALIGN);
+    assert(alignof(NewOrder)        >= MSG_ALIGN);
+    assert(alignof(CancelOrder)     >= MSG_ALIGN);
+    assert(alignof(ModifyOrder)     >= MSG_ALIGN);
+    assert(alignof(TradeEvent)      >= MSG_ALIGN);
+    assert(alignof(OrderBookUpdate) >= MSG_ALIGN);
+    assert(alignof(ExecutionReport) >= MSG_ALIGN);
+    assert(alignof(Heartbeat)       >= MSG_ALIGN);
+    assert(alignof(Logon)           >= MSG_ALIGN);
+    assert(alignof(Logout)          >= MSG_ALIGN);
 }
 
 // ─── Test: serialize → parse round-trip for NewOrder ────────────────────────
@@ -133,7 +148,7 @@ void test_peek_header() {
     assert(hdr.sequence_num == 42);
 }
 
-// ─── Test: TcpRecvBuffer accumulation ───────────────────────────────────────
+// ─── Test: TcpRecvBuffer accumulation (ring buffer version) ─────────────────
 void test_tcp_recv_buffer() {
     TcpRecvBuffer rbuf(4096);
     assert(rbuf.readable() == 0);
@@ -151,6 +166,7 @@ void test_tcp_recv_buffer() {
     assert(rbuf.readable()    == n);
     assert(rbuf.next_msg_len() == n);
 
+    // Consume (should be O(1) with ring buffer — no memmove)
     rbuf.consume(n);
     assert(rbuf.readable()    == 0);
     assert(rbuf.next_msg_len() == 0);
@@ -166,11 +182,135 @@ void test_msg_wire_size() {
     assert(msg_wire_size(MsgType::EXECUTION_REPORT)   == sizeof(ExecutionReport));
 }
 
+// ─── Test: zero-copy view returns valid pointer ─────────────────────────────
+void test_zero_copy_view() {
+    auto order = msg::make_new_order(
+        42, 1, 100'00000000LL, 50, Side::BUY);
+
+    // Serialize into an aligned buffer
+    alignas(64) uint8_t buf[128];
+    size_t written = Serializer::serialize(
+        buf, sizeof(buf), order, MsgType::NEW_ORDER, 1);
+
+    // View should return a pointer directly into buf (no copy)
+    auto view = Parser::view<NewOrder>(buf, written);
+    assert(view);
+    assert(view->client_order_id == 42);
+    assert(view->symbol_id       == 1);
+    assert(view->price           == 100'00000000LL);
+    assert(view->quantity         == 50);
+    assert(view->side            == Side::BUY);
+
+    // Verify the pointer is actually into buf, not a copy
+    const auto* ptr = view.get();
+    assert(ptr == reinterpret_cast<const NewOrder*>(buf));
+}
+
+// ─── Test: zero-copy view with insufficient buffer ──────────────────────────
+void test_zero_copy_view_insufficient() {
+    uint8_t tiny[4] = {0};
+    auto view = Parser::view<NewOrder>(tiny, sizeof(tiny));
+    assert(!view);
+}
+
+// ─── Test: write_in_place constructs message directly in buffer ─────────────
+void test_write_in_place() {
+    alignas(64) uint8_t buf[128];
+
+    auto* msg = Serializer::write_in_place<NewOrder>(
+        buf, sizeof(buf), MsgType::NEW_ORDER, 99);
+
+    assert(msg != nullptr);
+    assert(msg == reinterpret_cast<NewOrder*>(buf));
+
+    // Fill fields directly (no intermediate struct)
+    msg->client_order_id = 777;
+    msg->symbol_id       = 3;
+    msg->price           = 200'00000000LL;
+    msg->quantity         = 25;
+    msg->side            = Side::SELL;
+    msg->order_type      = OrderType::LIMIT;
+    msg->time_in_force   = TimeInForce::GTC;
+
+    // Verify header was pre-stamped
+    assert(msg->header.msg_type == static_cast<uint16_t>(MsgType::NEW_ORDER));
+    assert(msg->header.msg_len  == sizeof(NewOrder));
+    assert(msg->header.sequence_num == 99);
+
+    // Verify fields are readable through a view
+    auto view = Parser::view<NewOrder>(buf, sizeof(NewOrder));
+    assert(view);
+    assert(view->client_order_id == 777);
+    assert(view->price           == 200'00000000LL);
+    assert(view->side            == Side::SELL);
+}
+
+// ─── Test: IPCMessage emplace builds payload in-place ───────────────────────
+void test_ipc_emplace() {
+    IPCMessage ipc_msg{};
+
+    auto* order = ipc_msg.emplace<NewOrder>(MsgType::NEW_ORDER, 42);
+    assert(order != nullptr);
+
+    // Fill directly
+    order->client_order_id = 123;
+    order->symbol_id       = 1;
+    order->price           = 150'00000000LL;
+    order->quantity         = 100;
+    order->side            = Side::BUY;
+
+    // Verify IPC envelope
+    assert(ipc_msg.msg_type   == static_cast<uint16_t>(MsgType::NEW_ORDER));
+    assert(ipc_msg.msg_len    == sizeof(NewOrder));
+    assert(ipc_msg.session_id == 42);
+
+    // Verify payload is readable through as<T>()
+    const auto* view = ipc_msg.as<NewOrder>();
+    assert(view->client_order_id == 123);
+    assert(view->price           == 150'00000000LL);
+    assert(view->side            == Side::BUY);
+}
+
+// ─── Test: TcpRecvBuffer multiple messages (ring buffer validation) ─────────
+void test_tcp_recv_buffer_multi() {
+    TcpRecvBuffer rbuf(4096);
+
+    // Send 3 messages into the buffer
+    for (int i = 0; i < 3; ++i) {
+        auto order = msg::make_new_order(
+            static_cast<uint64_t>(i), 1, 100'00000000LL, 10, Side::BUY);
+        alignas(64) uint8_t wire[64];
+        size_t n = Serializer::serialize(
+            wire, sizeof(wire), order, MsgType::NEW_ORDER,
+            static_cast<uint64_t>(i));
+
+        std::memcpy(rbuf.write_ptr(), wire, n);
+        rbuf.commit(n);
+    }
+
+    assert(rbuf.readable() == 3 * sizeof(NewOrder));
+
+    // Consume one at a time (O(1) each, no memmove)
+    for (int i = 0; i < 3; ++i) {
+        size_t msg_len = rbuf.next_msg_len();
+        assert(msg_len == sizeof(NewOrder));
+
+        auto view = Parser::view<NewOrder>(rbuf.read_ptr(), rbuf.readable());
+        assert(view);
+        assert(view->client_order_id == static_cast<uint64_t>(i));
+
+        rbuf.consume(msg_len);
+    }
+
+    assert(rbuf.readable() == 0);
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
 int main() {
     std::printf("Running message protocol tests:\n");
 
     TEST(struct_sizes)
+    TEST(struct_alignment)
     TEST(new_order_roundtrip)
     TEST(cancel_order_roundtrip)
     TEST(modify_order_roundtrip)
@@ -179,6 +319,11 @@ int main() {
     TEST(peek_header)
     TEST(tcp_recv_buffer)
     TEST(msg_wire_size)
+    TEST(zero_copy_view)
+    TEST(zero_copy_view_insufficient)
+    TEST(write_in_place)
+    TEST(ipc_emplace)
+    TEST(tcp_recv_buffer_multi)
 
     std::printf("\n%d tests passed.\n", tests_passed);
     return 0;

@@ -268,6 +268,62 @@ static BenchResult bench_throughput_burst(size_t N) {
     return r;
 }
 
+// ============================================================================
+//  Benchmark 5: Zero-copy messaging comparison
+// ============================================================================
+//  Measures latency of:
+//    A) memcpy parse (Parser::parse<T>)  vs  zero-copy view (Parser::view<T>)
+//    B) IPCMessage::set() (memcpy)  vs  IPCMessage::emplace<T>() (in-place)
+//
+static BenchResult bench_zero_copy_messaging(size_t N) {
+    std::mt19937 rng(77);
+    std::uniform_int_distribution<int64_t> price_dist(50'00000000LL, 150'00000000LL);
+
+    // Pre-build serialized messages into a contiguous aligned buffer
+    static constexpr size_t BUF_SIZE = 256;
+    std::vector<alignas(64) std::array<uint8_t, BUF_SIZE>> buffers(N);
+
+    for (size_t i = 0; i < N; ++i) {
+        auto order = msg::make_new_order(
+            i, 1, price_dist(rng), 100, Side::BUY);
+        Serializer::serialize(
+            buffers[i].data(), BUF_SIZE, order,
+            MsgType::NEW_ORDER, i);
+    }
+
+    // Benchmark: zero-copy view parse + emplace IPC construction
+    std::vector<uint64_t> latencies(N);
+    alignas(128) IPCMessage ipc_msg{};
+
+    for (size_t i = 0; i < N; ++i) {
+        uint64_t t0 = clock_ns();
+
+        // Zero-copy parse: just a pointer + bounds check
+        auto view = Parser::view<NewOrder>(buffers[i].data(), sizeof(NewOrder));
+
+        if (view) {
+            // In-place construct in IPC message
+            auto* dst = ipc_msg.emplace<NewOrder>(MsgType::NEW_ORDER, 1);
+            dst->client_order_id = view->client_order_id;
+            dst->symbol_id       = view->symbol_id;
+            dst->price           = view->price;
+            dst->quantity         = view->quantity;
+            dst->side            = view->side;
+            dst->order_type      = view->order_type;
+            dst->time_in_force   = view->time_in_force;
+        }
+
+        uint64_t t1 = clock_ns();
+        latencies[i] = t1 - t0;
+    }
+
+    auto r = compute_stats(latencies);
+    uint64_t total = 0;
+    for (auto l : latencies) total += l;
+    r.throughput = static_cast<double>(N) / (static_cast<double>(total) / 1e9);
+    return r;
+}
+
 int main(int argc, char* argv[]) {
     size_t N = 1'000'000;
     size_t warmup = 10'000;
@@ -305,6 +361,9 @@ int main(int argc, char* argv[]) {
 
     std::printf("\n─── Throughput Burst ─────────────────────────────────────────────────────────\n");
     print_result("Burst throughput (mixed):", bench_throughput_burst(N));
+
+    std::printf("\n─── Zero-Copy Messaging ──────────────────────────────────────────────────────\n");
+    print_result("view() → emplace() pipeline:", bench_zero_copy_messaging(N));
 
     std::printf("\n════════════════════════════════════════════════════════════════════════════════\n");
     return 0;

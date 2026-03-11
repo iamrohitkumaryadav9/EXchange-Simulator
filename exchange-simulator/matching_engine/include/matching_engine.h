@@ -48,7 +48,7 @@ private:
     OrderBook& get_book(uint32_t symbol_id);
 
     // Send execution report back to gateway via SPSC
-    void send_exec_report(uint32_t session_id, ExecutionReport rpt);
+    void send_exec_report(uint32_t session_id, const ExecutionReport& rpt);
 
     // Publish trade/book update to market data publisher
     void publish_trade(const TradeEvent& trade);

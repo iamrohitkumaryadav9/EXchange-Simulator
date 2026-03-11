@@ -179,18 +179,19 @@ void MatchingEngine::on_modify_order(uint32_t session_id, const ModifyOrder& msg
 // ============================================================================
 //  Send exec report via SPSC queue (zero syscalls)
 // ============================================================================
-void MatchingEngine::send_exec_report(uint32_t session_id, ExecutionReport rpt)
+void MatchingEngine::send_exec_report(uint32_t session_id, const ExecutionReport& rpt)
 {
     if (!ipc_) [[unlikely]] return;
 
-    // Stamp header
-    rpt.header.msg_type     = static_cast<uint16_t>(MsgType::EXECUTION_REPORT);
-    rpt.header.msg_len      = sizeof(ExecutionReport);
-    rpt.header.timestamp_ns = clock_ns();
-
-    // Pack into IPC message
+    // Pack into IPC message — single copy of the exec report
     IPCMessage ipc_msg{};
     ipc_msg.set(MsgType::EXECUTION_REPORT, session_id, rpt);
+
+    // Stamp header directly in the IPC payload (avoids mutating caller's struct)
+    auto* payload_rpt = ipc_msg.as_mut<ExecutionReport>();
+    payload_rpt->header.msg_type     = static_cast<uint16_t>(MsgType::EXECUTION_REPORT);
+    payload_rpt->header.msg_len      = sizeof(ExecutionReport);
+    payload_rpt->header.timestamp_ns = clock_ns();
 
     // Push to engine→gw queue (non-blocking)
     ipc_->engine_to_gw.try_push(ipc_msg);
@@ -291,6 +292,7 @@ void MatchingEngine::publish_trade(const TradeEvent& trade)
 
     MDMessage msg{};
     msg.length = sizeof(TradeEvent);
+    // Direct copy into payload (single memcpy, unavoidable for MDMessage)
     std::memcpy(msg.payload, &trade, sizeof(TradeEvent));
     mdp_queue_->try_push(msg);
 }

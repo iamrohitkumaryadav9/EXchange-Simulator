@@ -108,8 +108,9 @@ void TraderSession::run() {
                     if (hdr.msg_type ==
                         static_cast<uint16_t>(MsgType::EXECUTION_REPORT)) {
 
+                        // Zero-copy: view directly into recv buffer
                         auto rpt =
-                            Parser::parse<ExecutionReport>(
+                            Parser::view<ExecutionReport>(
                                 recv_buf.read_ptr(),
                                 recv_buf.readable());
 

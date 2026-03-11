@@ -208,8 +208,12 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
         auto msg_type = static_cast<MsgType>(hdr.msg_type);
 
+        // ── Zero-copy parsing: view<T>() returns a pointer into the
+        //    recv buffer — no memcpy, no std::optional construction.
+        //    Buffer is valid for the scope of each case.
+
         if (msg_type == MsgType::NEW_ORDER) {
-            auto msg = Parser::parse<NewOrder>(
+            auto msg = Parser::view<NewOrder>(
                 session.recv_buf.read_ptr(),
                 session.recv_buf.readable());
 
@@ -221,17 +225,21 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
                     uint32_t lower = static_cast<uint32_t>(msg->client_order_id);
                     session.original_ids[lower] = msg->client_order_id;
 
+                    // Build masked order directly in IPC message
                     uint64_t masked =
                         (static_cast<uint64_t>(session.session_id) << 32) | lower;
-                    msg->client_order_id = masked;
+
+                    // Copy into IPC, patching client_order_id
+                    NewOrder patched = *msg;
+                    patched.client_order_id = masked;
 
                     forward_to_engine(MsgType::NEW_ORDER, session.session_id,
-                                      &(*msg), sizeof(NewOrder));
+                                      &patched, sizeof(NewOrder));
                 }
             }
         }
         else if (msg_type == MsgType::CANCEL_ORDER) {
-            auto msg = Parser::parse<CancelOrder>(
+            auto msg = Parser::view<CancelOrder>(
                 session.recv_buf.read_ptr(),
                 session.recv_buf.readable());
 
@@ -241,14 +249,16 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
                 uint64_t masked =
                     (static_cast<uint64_t>(session.session_id) << 32) | lower;
-                msg->client_order_id = masked;
+
+                CancelOrder patched = *msg;
+                patched.client_order_id = masked;
 
                 forward_to_engine(MsgType::CANCEL_ORDER, session.session_id,
-                                  &(*msg), sizeof(CancelOrder));
+                                  &patched, sizeof(CancelOrder));
             }
         }
         else if (msg_type == MsgType::MODIFY_ORDER) {
-            auto msg = Parser::parse<ModifyOrder>(
+            auto msg = Parser::view<ModifyOrder>(
                 session.recv_buf.read_ptr(),
                 session.recv_buf.readable());
 
@@ -258,10 +268,12 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
                 uint64_t masked =
                     (static_cast<uint64_t>(session.session_id) << 32) | lower;
-                msg->client_order_id = masked;
+
+                ModifyOrder patched = *msg;
+                patched.client_order_id = masked;
 
                 forward_to_engine(MsgType::MODIFY_ORDER, session.session_id,
-                                  &(*msg), sizeof(ModifyOrder));
+                                  &patched, sizeof(ModifyOrder));
             }
         }
 
@@ -297,16 +309,17 @@ void Gateway::poll_shm_clients() {
 void Gateway::poll_engine_responses(int epoll_fd) {
     if (!ipc_) [[unlikely]] return;
 
-    // Batch drain up to 64 messages per poll cycle
-    for (int batch = 0; batch < 64; ++batch) {
-        auto msg_opt = ipc_->engine_to_gw.try_pop();
-        if (!msg_opt) break;
+    // Pre-allocated message buffer — avoids std::optional overhead
+    alignas(128) IPCMessage ipc_msg{};
 
-        const IPCMessage& ipc_msg = *msg_opt;
+    // Batch drain up to 64 messages per poll cycle (pointer-based try_pop)
+    for (int batch = 0; batch < 64; ++batch) {
+        if (!ipc_->engine_to_gw.try_pop(&ipc_msg)) break;
 
         if (static_cast<MsgType>(ipc_msg.msg_type) != MsgType::EXECUTION_REPORT)
             continue;
 
+        // Zero-copy: read directly from IPC message payload
         const auto* rpt = ipc_msg.as<ExecutionReport>();
         uint32_t session_id = ipc_msg.session_id;
 
@@ -352,6 +365,7 @@ void Gateway::poll_engine_responses(int epoll_fd) {
             }
         }
 
+        // Build response directly in send buffer
         alignas(64) uint8_t send_buf[sizeof(ExecutionReport)];
         std::memcpy(send_buf, rpt, sizeof(ExecutionReport));
 

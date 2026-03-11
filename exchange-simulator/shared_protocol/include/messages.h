@@ -29,6 +29,14 @@ inline constexpr uint32_t MAX_BOOK_DEPTH      = 10;
 inline constexpr uint16_t PROTOCOL_VERSION     = 1;
 
 // ============================================================================
+//  Alignment requirement for zero-copy message access
+// ============================================================================
+//  All message structs use alignas(8) so that reinterpret_cast from
+//  8-byte-aligned SPSC queue slots and recv buffers is always safe.
+//  Combined with #pragma pack(1) for wire-exact internal layout.
+inline constexpr size_t MSG_ALIGN = 8;
+
+// ============================================================================
 //  Enumerations (uint8_t to minimize wire size)
 // ============================================================================
 
@@ -113,7 +121,7 @@ enum class RejectReason : uint16_t {
 //
 #pragma pack(push, 1)
 
-struct MessageHeader {
+struct alignas(MSG_ALIGN) MessageHeader {
     uint16_t msg_type;       // MsgType enum
     uint16_t msg_len;        // Total message length including this header
     uint64_t sequence_num;   // Per-session monotonic sequence number
@@ -121,6 +129,7 @@ struct MessageHeader {
 };
 static_assert(sizeof(MessageHeader) == 20);
 static_assert(std::is_trivially_copyable_v<MessageHeader>);
+static_assert(alignof(MessageHeader) >= MSG_ALIGN);
 
 // ============================================================================
 //  NEW_ORDER — Client submits a new order
@@ -135,7 +144,7 @@ static_assert(std::is_trivially_copyable_v<MessageHeader>);
 //  │ 4 bytes  │ 1 byte   │ 1 byte     │ 1 byte        │ 1 byte      │
 //  └──────────┴───────────┴────────────┴───────────────┴─────────────┘
 //
-struct NewOrder {
+struct alignas(MSG_ALIGN) NewOrder {
     MessageHeader header;           //  0: [20]
     uint64_t      client_order_id;  // 20: [8]  client-assigned unique ID
     uint32_t      symbol_id;        // 28: [4]  numeric symbol identifier
@@ -148,6 +157,7 @@ struct NewOrder {
 };
 static_assert(sizeof(NewOrder) == 48);
 static_assert(std::is_trivially_copyable_v<NewOrder>);
+static_assert(alignof(NewOrder) >= MSG_ALIGN);
 
 // ============================================================================
 //  CANCEL_ORDER — Client requests cancellation of a resting order
@@ -161,7 +171,7 @@ static_assert(std::is_trivially_copyable_v<NewOrder>);
 //  │ symbol_id (4 B)                                                │
 //  └────────────────────────────────────────────────────────────────┘
 //
-struct CancelOrder {
+struct alignas(MSG_ALIGN) CancelOrder {
     MessageHeader header;              //  0: [20]
     uint64_t      client_order_id;     // 20: [8]  client's original order ID
     uint64_t      exchange_order_id;   // 28: [8]  exchange-assigned order ID
@@ -169,6 +179,7 @@ struct CancelOrder {
 };
 static_assert(sizeof(CancelOrder) == 40);
 static_assert(std::is_trivially_copyable_v<CancelOrder>);
+static_assert(alignof(CancelOrder) >= MSG_ALIGN);
 
 // ============================================================================
 //  MODIFY_ORDER — Client changes price or quantity of a resting order
@@ -184,7 +195,7 @@ static_assert(std::is_trivially_copyable_v<CancelOrder>);
 //  │ side (1) │ _pad (3)  │                                         │
 //  └──────────┴────────────┘                                        │
 //
-struct ModifyOrder {
+struct alignas(MSG_ALIGN) ModifyOrder {
     MessageHeader header;              //  0: [20]
     uint64_t      client_order_id;     // 20: [8]  new client order ID for modify
     uint64_t      exchange_order_id;   // 28: [8]  original exchange order ID
@@ -197,6 +208,7 @@ struct ModifyOrder {
 };
 static_assert(sizeof(ModifyOrder) == 56);
 static_assert(std::is_trivially_copyable_v<ModifyOrder>);
+static_assert(alignof(ModifyOrder) >= MSG_ALIGN);
 
 // ============================================================================
 //  TRADE_EVENT — Engine reports a trade (sent to Market Data Publisher)
@@ -213,7 +225,7 @@ static_assert(std::is_trivially_copyable_v<ModifyOrder>);
 //  │                      │ (1 B)            │(3 B)│                │
 //  └──────────────────────┴──────────────────┴─────┴────────────────┘
 //
-struct TradeEvent {
+struct alignas(MSG_ALIGN) TradeEvent {
     MessageHeader header;              //  0: [20]
     uint64_t      trade_id;            // 20: [8]  exchange-assigned trade ID
     uint32_t      symbol_id;           // 28: [4]  traded symbol
@@ -227,6 +239,7 @@ struct TradeEvent {
 };
 static_assert(sizeof(TradeEvent) == 64);
 static_assert(std::is_trivially_copyable_v<TradeEvent>);
+static_assert(alignof(TradeEvent) >= MSG_ALIGN);
 
 // ============================================================================
 //  ORDER_BOOK_UPDATE — Aggregated book level change (sent to MDP)
@@ -244,7 +257,7 @@ struct PriceLevel {
 };
 static_assert(sizeof(PriceLevel) == 16);
 
-struct OrderBookUpdate {
+struct alignas(MSG_ALIGN) OrderBookUpdate {
     MessageHeader header;                         //   0: [20]
     uint32_t      symbol_id;                      //  20: [4]
     uint8_t       num_bid_levels;                  //  24: [1]  populated bid levels
@@ -256,6 +269,7 @@ struct OrderBookUpdate {
 };
 static_assert(sizeof(OrderBookUpdate) == 348);
 static_assert(std::is_trivially_copyable_v<OrderBookUpdate>);
+static_assert(alignof(OrderBookUpdate) >= MSG_ALIGN);
 
 // ============================================================================
 //  MDMessage — Generic IPC container for SPSC queue to Market Data Publisher
@@ -278,7 +292,7 @@ static_assert(std::is_trivially_copyable_v<MDMessage>);
 //  EXECUTION_REPORT — Engine response routed through Gateway to Client
 // ============================================================================
 
-struct ExecutionReport {
+struct alignas(MSG_ALIGN) ExecutionReport {
     MessageHeader header;              //  0: [20]
     uint64_t      client_order_id;     // 20: [8]
     uint64_t      exchange_order_id;   // 28: [8]
@@ -293,17 +307,18 @@ struct ExecutionReport {
 };
 static_assert(sizeof(ExecutionReport) == 64);
 static_assert(std::is_trivially_copyable_v<ExecutionReport>);
+static_assert(alignof(ExecutionReport) >= MSG_ALIGN);
 
 // ============================================================================
 //  Session messages
 // ============================================================================
 
-struct Heartbeat {
+struct alignas(MSG_ALIGN) Heartbeat {
     MessageHeader header;    //  0: [20]
 };
 static_assert(sizeof(Heartbeat) == 20);
 
-struct Logon {
+struct alignas(MSG_ALIGN) Logon {
     MessageHeader header;             //  0: [20]
     uint32_t      client_id;          // 20: [4]  unique trader identifier
     uint16_t      protocol_version;   // 24: [2]  must match PROTOCOL_VERSION
@@ -311,7 +326,7 @@ struct Logon {
 };
 static_assert(sizeof(Logon) == 28);
 
-struct Logout {
+struct alignas(MSG_ALIGN) Logout {
     MessageHeader header;             //  0: [20]
     uint16_t      reason_code;        // 20: [2]  0=normal, 1=error, 2=timeout
     uint16_t      _pad0;              // 22: [2]
@@ -319,6 +334,11 @@ struct Logout {
 static_assert(sizeof(Logout) == 24);
 
 #pragma pack(pop)
+
+// ============================================================================
+//  Maximum message size across all types (for buffer sizing)
+// ============================================================================
+inline constexpr size_t MAX_MSG_SIZE = sizeof(OrderBookUpdate);  // 348B
 
 // ============================================================================
 //  Compile-time message trait — maps MsgType → struct & expected size
