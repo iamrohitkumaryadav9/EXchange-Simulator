@@ -14,15 +14,12 @@ static void signal_handler(int sig) {
     if (g_engine) g_engine->stop();
 }
 
-int main(int argc, char* argv[]) {
-    const char* socket_path = "/tmp/exchange_engine.sock";
-    if (argc > 1) socket_path = argv[1];
-
+int main(int /*argc*/, char* /*argv*/[]) {
     std::signal(SIGINT,  signal_handler);
     std::signal(SIGTERM, signal_handler);
 
     g_engine = std::make_unique<exchange::MatchingEngine>();
-    g_engine->run(socket_path);
+    g_engine->run();
 
     return 0;
 }

@@ -129,5 +129,4 @@ exchange-simulator/
 - **UDP multicast** for market data — O(1) send regardless of subscriber count
 
 ## License
-
-MIT
+Real Time System Project @IIIT Delhi

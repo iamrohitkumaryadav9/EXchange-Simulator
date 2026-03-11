@@ -16,17 +16,15 @@ static void signal_handler(int sig) {
 }
 
 int main(int argc, char* argv[]) {
-    uint16_t    port        = 9001;
-    const char* engine_path = "/tmp/exchange_engine.sock";
+    uint16_t port = 9001;
 
-    if (argc > 1) port        = static_cast<uint16_t>(std::atoi(argv[1]));
-    if (argc > 2) engine_path = argv[2];
+    if (argc > 1) port = static_cast<uint16_t>(std::atoi(argv[1]));
 
     std::signal(SIGINT,  signal_handler);
     std::signal(SIGTERM, signal_handler);
 
     g_gateway = std::make_unique<exchange::Gateway>();
-    g_gateway->run(port, engine_path);
+    g_gateway->run(port);
 
     return 0;
 }

@@ -19,6 +19,8 @@
 
 namespace exchange {
 
+inline constexpr size_t MAX_FILLS_PER_ORDER = 64;
+
 inline constexpr uint32_t NULL_ORDER_IDX = std::numeric_limits<uint32_t>::max();
 
 // ============================================================================
@@ -81,8 +83,19 @@ public:
     const Order& operator[](uint32_t idx) const noexcept { return orders_[idx]; }
 
     [[nodiscard]] bool is_valid(uint32_t idx) const noexcept {
-        return idx < orders_.size();  // Additional validity could be tracked
+        return idx < orders_.size();
     }
+
+    // Touch all pages to avoid page faults on hot path
+    void prefault() noexcept {
+        volatile char* p = reinterpret_cast<volatile char*>(orders_.data());
+        size_t total = orders_.size() * sizeof(Order);
+        for (size_t off = 0; off < total; off += 4096) {
+            p[off] = p[off];  // Read+write to fault in the page
+        }
+    }
+
+    size_t capacity() const noexcept { return orders_.size(); }
 
 private:
     std::vector<Order> orders_;
@@ -112,13 +125,15 @@ public:
     // Context used when adding an order to return allocated ID + fills
     struct AddResult {
         uint32_t exchange_order_id;
-        std::vector<Fill> fills;
+        uint32_t num_fills = 0;
+        Fill fills[MAX_FILLS_PER_ORDER];
     };
 
     // Context used when modifying an order (cancel/replace returns new ID)
     struct ModifyResult {
         uint32_t new_exchange_order_id;  // NULL_ORDER_IDX if unchanged
-        std::vector<Fill> fills;
+        uint32_t num_fills = 0;
+        Fill fills[MAX_FILLS_PER_ORDER];
     };
 
     // 1. Add order (executes crossing orders + rests remaining quantity)
@@ -136,6 +151,9 @@ public:
 
     // ─── Accessors ──────────────────────────────────────────────────────
     [[nodiscard]] uint32_t symbol_id() const noexcept { return symbol_id_; }
+
+    // Prefault the order pool memory (call at startup to avoid page faults)
+    void prefault_pool() noexcept { pool_.prefault(); }
 
     [[nodiscard]] std::optional<int64_t> best_bid() const noexcept {
         return (best_bid_idx_ <= best_ask_idx_ /* valid bounds */ &&
@@ -180,7 +198,7 @@ private:
     }
 
     // Matches incoming order against contra side
-    std::vector<Fill> match_incoming(Order& incoming);
+    uint32_t match_incoming(Order& incoming, Fill* fills, uint32_t max_fills);
 
     // Inserts resting order into intrusive queue
     void insert_to_level(uint32_t order_idx, uint32_t level_idx, Side side);

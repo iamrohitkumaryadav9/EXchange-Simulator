@@ -32,6 +32,10 @@ OrderBook::AddResult OrderBook::add_order(uint64_t client_id, int64_t price,
                                           uint32_t quantity, Side side,
                                           OrderType type, TimeInForce tif)
 {
+    AddResult result{};
+    result.exchange_order_id = NULL_ORDER_IDX;
+    result.num_fills = 0;
+
     // Clamp price bounds to prevent array overflow
     if (price < min_price_) price = min_price_;
     if (price > max_price_) price = max_price_;
@@ -46,18 +50,17 @@ OrderBook::AddResult OrderBook::add_order(uint64_t client_id, int64_t price,
     incoming.order_type      = type;
     incoming.time_in_force   = tif;
 
-    std::vector<Fill> fills = match_incoming(incoming);
+    result.num_fills = match_incoming(incoming, result.fills, MAX_FILLS_PER_ORDER);
 
     if (incoming.leaves_qty() == 0 || incoming.time_in_force != TimeInForce::GTC) {
         // Fully filled or IOC/FOK — do not rest
-        return {NULL_ORDER_IDX, std::move(fills)};
+        return result;
     }
 
     // Needs to rest — allocate from O(1) pool
     uint32_t o_idx = pool_.allocate();
-    if (o_idx == NULL_ORDER_IDX) {
-        std::printf("[LOB] Warning: Order pool full! Sym=%u\n", symbol_id_);
-        return {NULL_ORDER_IDX, std::move(fills)};
+    if (o_idx == NULL_ORDER_IDX) [[unlikely]] {
+        return result;
     }
 
     Order& o = pool_[o_idx];
@@ -73,7 +76,8 @@ OrderBook::AddResult OrderBook::add_order(uint64_t client_id, int64_t price,
     insert_to_level(o_idx, level_idx, o.side);
     update_best_prices(level_idx, o.side);
 
-    return {o_idx, std::move(fills)};
+    result.exchange_order_id = o_idx;
+    return result;
 }
 
 bool OrderBook::cancel_order(uint32_t exchange_order_idx) {
@@ -99,10 +103,14 @@ OrderBook::ModifyResult OrderBook::modify_order(uint32_t exchange_order_idx,
                                                  int64_t new_price,
                                                  uint32_t new_quantity)
 {
-    if (!pool_.is_valid(exchange_order_idx)) return {NULL_ORDER_IDX, {}};
+    ModifyResult result{};
+    result.new_exchange_order_id = NULL_ORDER_IDX;
+    result.num_fills = 0;
+
+    if (!pool_.is_valid(exchange_order_idx)) return result;
 
     Order& o = pool_[exchange_order_idx];
-    if (o.leaves_qty() == 0) return {NULL_ORDER_IDX, {}};
+    if (o.leaves_qty() == 0) return result;
 
     // Clamp price bounds
     if (new_price < min_price_) new_price = min_price_;
@@ -125,7 +133,8 @@ OrderBook::ModifyResult OrderBook::modify_order(uint32_t exchange_order_idx,
         }
 
         // Priority retained — exchange_order_id is unchanged
-        return {exchange_order_idx, {}};
+        result.new_exchange_order_id = exchange_order_idx;
+        return result;
     }
 
     // Slow path: Cancel/Replace (lose priority)
@@ -134,23 +143,26 @@ OrderBook::ModifyResult OrderBook::modify_order(uint32_t exchange_order_idx,
     cancel_order(exchange_order_idx);
 
     // Re-add to the book as a completely new order
-    auto result = add_order(cid, new_price, new_quantity, s,
-                            OrderType::LIMIT, TimeInForce::GTC);
-    return {result.exchange_order_id, std::move(result.fills)};
+    auto add_result = add_order(cid, new_price, new_quantity, s,
+                                OrderType::LIMIT, TimeInForce::GTC);
+    result.new_exchange_order_id = add_result.exchange_order_id;
+    result.num_fills = add_result.num_fills;
+    std::memcpy(result.fills, add_result.fills, add_result.num_fills * sizeof(Fill));
+    return result;
 }
 
 // ─── Internal Matching Engine Logic ─────────────────────────────────────────
 
-std::vector<Fill> OrderBook::match_incoming(Order& incoming) {
-    std::vector<Fill> fills;
+uint32_t OrderBook::match_incoming(Order& incoming, Fill* fills, uint32_t max_fills) {
+    uint32_t fill_count = 0;
 
     auto& contra_array = (incoming.side == Side::BUY) ? asks_ : bids_;
-    uint32_t& best_contra_idx = (incoming.side == Side::BUY) ? best_ask_idx_ : best_bid_idx_;
+    uint32_t& best_contra_idx [[maybe_unused]] = (incoming.side == Side::BUY) ? best_ask_idx_ : best_bid_idx_;
 
     const int32_t step = (incoming.side == Side::BUY) ? 1 : -1;
-    uint32_t current_idx = best_contra_idx;
+    uint32_t current_idx = (incoming.side == Side::BUY) ? best_ask_idx_ : best_bid_idx_;
 
-    while (incoming.leaves_qty() > 0) {
+    while (incoming.leaves_qty() > 0 && fill_count < max_fills) {
         // Bounds check
         if (incoming.side == Side::BUY && current_idx >= contra_array.size()) break;
         if (incoming.side == Side::SELL && current_idx > contra_array.size()) break; // 0-1 underflow wrap
@@ -169,13 +181,13 @@ std::vector<Fill> OrderBook::match_incoming(Order& incoming) {
 
             // Walk the queue at this price level
             uint32_t resting_idx = level.head_order_idx;
-            while (resting_idx != NULL_ORDER_IDX && incoming.leaves_qty() > 0) {
+            while (resting_idx != NULL_ORDER_IDX && incoming.leaves_qty() > 0 && fill_count < max_fills) {
                 Order& resting = pool_[resting_idx];
                 uint32_t next_resting_idx = resting.next_idx;
 
                 uint32_t fill_qty = std::min(incoming.leaves_qty(), resting.leaves_qty());
 
-                Fill fill{};
+                Fill& fill = fills[fill_count];
                 fill.trade_id       = next_trade_id_++;
                 fill.price          = level_price;
                 fill.quantity       = fill_qty;
@@ -193,7 +205,7 @@ std::vector<Fill> OrderBook::match_incoming(Order& incoming) {
                 resting.filled_qty  += fill_qty;
 
                 level.total_quantity -= fill_qty;
-                fills.push_back(fill);
+                fill_count++;
 
                 if (resting.leaves_qty() == 0) {
                     unlink_from_level(resting_idx, current_idx, (incoming.side == Side::BUY ? Side::SELL : Side::BUY));
@@ -209,7 +221,7 @@ std::vector<Fill> OrderBook::match_incoming(Order& incoming) {
         current_idx += step;
     }
 
-    return fills;
+    return fill_count;
 }
 
 void OrderBook::insert_to_level(uint32_t order_idx, uint32_t level_idx, Side side) {

@@ -221,9 +221,11 @@ void TraderSession::run() {
 
                     if (sent == static_cast<ssize_t>(sz)) {
 
+#ifdef EXCHANGE_DEBUG
                         printf("[TRADER %u] Sent order %lu\n",
                                client_id_,
                                tracking_coid);
+#endif
 
                         in_flight_times_[tracking_coid] =
                             clock_ns();

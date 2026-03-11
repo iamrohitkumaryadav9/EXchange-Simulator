@@ -12,3 +12,16 @@ target_include_directories(bench_orderbook PRIVATE
 )
 
 target_link_libraries(bench_orderbook PRIVATE pthread)
+
+# End-to-end pipeline benchmark: full SPSC pipeline latency
+add_executable(bench_e2e
+    bench_e2e.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+
+target_include_directories(bench_e2e PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_e2e PRIVATE pthread rt)

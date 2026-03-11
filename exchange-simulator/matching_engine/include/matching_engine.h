@@ -4,11 +4,13 @@
 // ============================================================================
 
 #include <cstdint>
-#include <unordered_map>
+#include <array>
 #include <memory>
+#include <vector>
 #include <messages.h>
 #include <serialization.h>
 #include <spsc_queue.h>
+#include <ipc_queue.h>
 #include "order_book.h"
 
 namespace exchange {
@@ -17,13 +19,13 @@ class MatchingEngine {
 public:
     MatchingEngine();
 
-    // Process an incoming order message from the gateway
-    void on_new_order(int gw_fd, const NewOrder& msg);
-    void on_cancel_order(int gw_fd, const CancelOrder& msg);
-    void on_modify_order(int gw_fd, const ModifyOrder& msg);
+    // Process an incoming order message
+    void on_new_order(uint32_t session_id, const NewOrder& msg);
+    void on_cancel_order(uint32_t session_id, const CancelOrder& msg);
+    void on_modify_order(uint32_t session_id, const ModifyOrder& msg);
 
-    // Run the engine event loop (blocking)
-    void run(const char* gateway_socket_path);
+    // Run the engine event loop (blocking, busy-poll on SPSC)
+    void run();
 
     // Stop the engine
     void stop() noexcept { running_ = false; }
@@ -31,20 +33,22 @@ public:
 private:
     bool running_ = false;
 
-    // Symbol ID → OrderBook
-    std::unordered_map<uint32_t, std::unique_ptr<OrderBook>> books_;
+    static constexpr uint32_t MAX_SYMBOLS = 16;
+
+    // Symbol ID → OrderBook (flat array for O(1) lookup)
+    std::array<std::unique_ptr<OrderBook>, MAX_SYMBOLS> books_{};
+
+    // IPC queues (shared memory)
+    IPCQueues* ipc_ = nullptr;
 
     // Shared Memory queue to Market Data Publisher
     SPSCQueue<MDMessage, 1024>* mdp_queue_ = nullptr;
 
-    // Gateway UNIX Socket Connections (FD -> RecvBuffer)
-    std::unordered_map<int, TcpRecvBuffer> gateway_sessions_;
-
     // Get or create order book for a symbol
     OrderBook& get_book(uint32_t symbol_id);
 
-    // Send execution report back to gateway
-    void send_exec_report(int fd, ExecutionReport rpt);
+    // Send execution report back to gateway via SPSC
+    void send_exec_report(uint32_t session_id, ExecutionReport rpt);
 
     // Publish trade/book update to market data publisher
     void publish_trade(const TradeEvent& trade);

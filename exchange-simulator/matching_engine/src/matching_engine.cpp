@@ -1,36 +1,47 @@
 // ============================================================================
-//  matching_engine.cpp — Core engine orchestrator
+//  matching_engine.cpp — Core engine orchestrator (Phase 2: SPSC IPC)
+// ============================================================================
+//
+//  The engine runs a pure userspace busy-poll loop on SPSC queues:
+//    1. Poll gw_to_engine queue for incoming orders
+//    2. Dispatch to appropriate order book
+//    3. Push execution reports to engine_to_gw queue
+//    4. Push trade/book updates to MDP queue
+//
+//  Zero syscalls on the hot path. Zero heap allocations.
+//
 // ============================================================================
 
 #include "matching_engine.h"
 #include <serialization.h>
-#include <socket_utils.h>
 #include <timestamp.h>
 #include <shm_utils.h>
+#include <cpu_pinning.h>
+#include <huge_pages.h>
 #include <cstdio>
 #include <cstring>
-#include <sys/epoll.h>
-#include <unistd.h>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace exchange {
 
 MatchingEngine::MatchingEngine() {
-
-    books_.emplace(
+    // Pre-create order book for symbol 1 (flat array, O(1) lookup)
+    books_[1] = std::make_unique<OrderBook>(
         1,
-        std::make_unique<OrderBook>(
-            1,
-            0,
-            200'00000000LL,
-            1'000000LL,
-            2000000));
+        0,
+        200'00000000LL,
+        1'000000LL,
+        2000000);
 }
 
 OrderBook& MatchingEngine::get_book(uint32_t symbol_id) {
-    return *books_.at(symbol_id);
+    return *books_[symbol_id];
 }
 
-void MatchingEngine::on_new_order(int gw_fd, const NewOrder& msg)
+void MatchingEngine::on_new_order(uint32_t session_id, const NewOrder& msg)
 {
     auto& book = get_book(msg.symbol_id);
 
@@ -43,107 +54,36 @@ void MatchingEngine::on_new_order(int gw_fd, const NewOrder& msg)
             msg.order_type,
             msg.time_in_force);
 
+    // Send NEW ack
     ExecutionReport rpt{};
-    rpt.client_order_id = msg.client_order_id;
+    rpt.client_order_id   = msg.client_order_id;
     rpt.exchange_order_id = result.exchange_order_id;
-    rpt.exec_type = ExecType::NEW;
-    rpt.symbol_id = msg.symbol_id;
-
-    send_exec_report(gw_fd, rpt);
-
-    for (const auto& fill : result.fills) {
-
-        ExecutionReport fill_rpt{};
-        fill_rpt.client_order_id = msg.client_order_id;
-        fill_rpt.exchange_order_id = result.exchange_order_id;
-        fill_rpt.exec_type = ExecType::FILL;
-        fill_rpt.symbol_id = msg.symbol_id;
-
-        send_exec_report(gw_fd, fill_rpt);
-
-        TradeEvent trade{};
-        trade.header.msg_type =
-            static_cast<uint16_t>(MsgType::TRADE_EVENT);
-        trade.header.msg_len = sizeof(TradeEvent);
-        trade.header.timestamp_ns = clock_ns();
-
-        trade.trade_id = fill.trade_id;
-        trade.symbol_id = msg.symbol_id;
-        trade.price = fill.price;
-        trade.quantity = fill.quantity;
-        trade.buy_order_id = fill.buy_order_id;
-        trade.sell_order_id = fill.sell_order_id;
-        trade.aggressor_side = fill.aggressor_side;
-
-        publish_trade(trade);
-    }
-
-    publish_book_update(book.build_snapshot());
-}
-
-void MatchingEngine::on_cancel_order(int gw_fd, const CancelOrder& msg)
-{
-    auto& book = get_book(msg.symbol_id);
-
-    bool ok =
-        book.cancel_order(
-            static_cast<uint32_t>(msg.exchange_order_id));
-
-    ExecutionReport rpt{};
-    rpt.client_order_id   = msg.client_order_id;
-    rpt.exchange_order_id = msg.exchange_order_id;
+    rpt.exec_type         = ExecType::NEW;
     rpt.symbol_id         = msg.symbol_id;
+    rpt.side              = msg.side;
 
-    rpt.exec_type = ok ? ExecType::CANCELED : ExecType::REJECTED;
+    send_exec_report(session_id, rpt);
 
-    send_exec_report(gw_fd, rpt);
-
-    publish_book_update(book.build_snapshot());
-}
-
-void MatchingEngine::on_modify_order(
-    int gw_fd,
-    const ModifyOrder& msg)
-{
-    auto& book = get_book(msg.symbol_id);
-
-    auto result =
-        book.modify_order(
-            static_cast<uint32_t>(msg.exchange_order_id),
-            msg.new_price,
-            msg.new_quantity);
-
-    uint32_t new_oid = result.new_exchange_order_id;
-    auto& fills      = result.fills;
-
-    ExecutionReport rpt{};
-    rpt.client_order_id   = msg.client_order_id;
-    rpt.exchange_order_id = new_oid;
-    rpt.symbol_id         = msg.symbol_id;
-
-    rpt.exec_type =
-        (new_oid != NULL_ORDER_IDX)
-        ? ExecType::MODIFIED
-        : ExecType::REJECTED;
-
-    send_exec_report(gw_fd, rpt);
-
-    for (const auto& fill : fills) {
+    // Send fill reports
+    for (uint32_t i = 0; i < result.num_fills; ++i) {
+        const auto& fill = result.fills[i];
 
         ExecutionReport fill_rpt{};
         fill_rpt.client_order_id   = msg.client_order_id;
-        fill_rpt.exchange_order_id = new_oid;
+        fill_rpt.exchange_order_id = result.exchange_order_id;
         fill_rpt.exec_type         = ExecType::FILL;
         fill_rpt.symbol_id         = msg.symbol_id;
+        fill_rpt.exec_price        = fill.price;
+        fill_rpt.exec_qty          = fill.quantity;
+        fill_rpt.side              = msg.side;
 
-        send_exec_report(gw_fd, fill_rpt);
+        send_exec_report(session_id, fill_rpt);
 
+        // Publish trade to market data
         TradeEvent trade{};
-        trade.header.msg_type =
-            static_cast<uint16_t>(MsgType::TRADE_EVENT);
-        trade.header.msg_len = sizeof(TradeEvent);
+        trade.header.msg_type     = static_cast<uint16_t>(MsgType::TRADE_EVENT);
+        trade.header.msg_len      = sizeof(TradeEvent);
         trade.header.timestamp_ns = clock_ns();
-
         trade.trade_id       = fill.trade_id;
         trade.symbol_id      = msg.symbol_id;
         trade.price          = fill.price;
@@ -155,251 +95,212 @@ void MatchingEngine::on_modify_order(
         publish_trade(trade);
     }
 
-    publish_book_update(book.build_snapshot());
-}
-
-void MatchingEngine::send_exec_report(int gw_fd, ExecutionReport rpt)
-{
-    alignas(64) uint8_t buf[128];
-
-    size_t n =
-        Serializer::serialize(
-            buf,
-            sizeof(buf),
-            rpt,
-            MsgType::EXECUTION_REPORT,
-            0);
-
-    if (n > 0) {
-        printf("[ENGINE] Sending execution report\n");
-        if (write(gw_fd, buf, n) < 0) {
-            std::fprintf(stderr,
-                "[ENGINE] ExecReport send failed\n");
-        }
+    // Only publish book update if there were fills
+    if (result.num_fills > 0) {
+        publish_book_update(book.build_snapshot());
     }
 }
 
-void MatchingEngine::run(const char* gateway_socket_path)
+void MatchingEngine::on_cancel_order(uint32_t session_id, const CancelOrder& msg)
 {
-    std::printf("[ENGINE] Starting on UNIX socket: %s\n",
-                gateway_socket_path);
+    auto& book = get_book(msg.symbol_id);
 
+    bool ok = book.cancel_order(static_cast<uint32_t>(msg.exchange_order_id));
+
+    ExecutionReport rpt{};
+    rpt.client_order_id   = msg.client_order_id;
+    rpt.exchange_order_id = msg.exchange_order_id;
+    rpt.symbol_id         = msg.symbol_id;
+    rpt.exec_type         = ok ? ExecType::CANCELED : ExecType::REJECTED;
+
+    send_exec_report(session_id, rpt);
+
+    if (ok) {
+        publish_book_update(book.build_snapshot());
+    }
+}
+
+void MatchingEngine::on_modify_order(uint32_t session_id, const ModifyOrder& msg)
+{
+    auto& book = get_book(msg.symbol_id);
+
+    auto result = book.modify_order(
+        static_cast<uint32_t>(msg.exchange_order_id),
+        msg.new_price,
+        msg.new_quantity);
+
+    uint32_t new_oid = result.new_exchange_order_id;
+
+    ExecutionReport rpt{};
+    rpt.client_order_id   = msg.client_order_id;
+    rpt.exchange_order_id = new_oid;
+    rpt.symbol_id         = msg.symbol_id;
+    rpt.exec_type         = (new_oid != NULL_ORDER_IDX)
+                            ? ExecType::MODIFIED
+                            : ExecType::REJECTED;
+    rpt.side              = msg.side;
+
+    send_exec_report(session_id, rpt);
+
+    for (uint32_t i = 0; i < result.num_fills; ++i) {
+        const auto& fill = result.fills[i];
+
+        ExecutionReport fill_rpt{};
+        fill_rpt.client_order_id   = msg.client_order_id;
+        fill_rpt.exchange_order_id = new_oid;
+        fill_rpt.exec_type         = ExecType::FILL;
+        fill_rpt.symbol_id         = msg.symbol_id;
+        fill_rpt.exec_price        = fill.price;
+        fill_rpt.exec_qty          = fill.quantity;
+        fill_rpt.side              = msg.side;
+
+        send_exec_report(session_id, fill_rpt);
+
+        TradeEvent trade{};
+        trade.header.msg_type     = static_cast<uint16_t>(MsgType::TRADE_EVENT);
+        trade.header.msg_len      = sizeof(TradeEvent);
+        trade.header.timestamp_ns = clock_ns();
+        trade.trade_id       = fill.trade_id;
+        trade.symbol_id      = msg.symbol_id;
+        trade.price          = fill.price;
+        trade.quantity       = fill.quantity;
+        trade.buy_order_id   = fill.buy_order_id;
+        trade.sell_order_id  = fill.sell_order_id;
+        trade.aggressor_side = fill.aggressor_side;
+
+        publish_trade(trade);
+    }
+
+    if (result.num_fills > 0) {
+        publish_book_update(book.build_snapshot());
+    }
+}
+
+// ============================================================================
+//  Send exec report via SPSC queue (zero syscalls)
+// ============================================================================
+void MatchingEngine::send_exec_report(uint32_t session_id, ExecutionReport rpt)
+{
+    if (!ipc_) [[unlikely]] return;
+
+    // Stamp header
+    rpt.header.msg_type     = static_cast<uint16_t>(MsgType::EXECUTION_REPORT);
+    rpt.header.msg_len      = sizeof(ExecutionReport);
+    rpt.header.timestamp_ns = clock_ns();
+
+    // Pack into IPC message
+    IPCMessage ipc_msg{};
+    ipc_msg.set(MsgType::EXECUTION_REPORT, session_id, rpt);
+
+    // Push to engine→gw queue (non-blocking)
+    ipc_->engine_to_gw.try_push(ipc_msg);
+}
+
+// ============================================================================
+//  Engine main loop — pure userspace busy-poll (zero syscalls)
+// ============================================================================
+void MatchingEngine::run()
+{
+    std::printf("[ENGINE] Initializing SPSC IPC queues...\n");
+
+    // ─── Pin to isolated core (most critical thread) ────────────────
+    pin_to_core(DEFAULT_CORES.matching_engine);
+
+    // Create the shared memory IPC queues (engine is the creator)
+    ipc_ = init_ipc_queues(true);
+    std::printf("[ENGINE] IPC queues ready at %s\n", SHM_IPC_QUEUES);
+
+    // Create MDP queue
     try {
-        mdp_queue_ =
-            init_shm<SPSCQueue<MDMessage,1024>>(
-                "/mdp_queue",
-                true);
-
-        std::printf(
-            "[ENGINE] Created SPSC queue at /dev/shm/mdp_queue\n");
-
+        mdp_queue_ = init_shm<SPSCQueue<MDMessage, 1024>>("/mdp_queue", true);
+        std::printf("[ENGINE] MDP queue ready\n");
     } catch (...) {
-        std::fprintf(stderr,
-            "[ENGINE] Failed to initialize MDP queue\n");
+        std::fprintf(stderr, "[ENGINE] Failed to initialize MDP queue\n");
     }
 
-    int listen_fd = create_unix_listener(gateway_socket_path);
-    int epoll_fd  = epoll_create1(0);
-
-    epoll_event ev{};
-    ev.events  = EPOLLIN;
-    ev.data.fd = listen_fd;
-
-    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev);
+    // ─── Prefault order book memory (avoid page faults on hot path) ──
+    if (books_[1]) {
+        std::printf("[ENGINE] Prefaulting order book memory...\n");
+        // The order book pool is already allocated; touch pages to prefault
+        books_[1]->prefault_pool();
+    }
 
     running_ = true;
+    std::printf("[ENGINE] Busy-polling on SPSC queue (zero syscalls, core %d)...\n",
+                get_current_core());
 
-    std::printf("[ENGINE] Listening for gateway connections...\n");
+    // ─── Main event loop: pure userspace, no kernel involvement ─────
+    //     Batch processing: drain up to 64 messages per iteration
+    //     for maximum throughput under load.
+    static constexpr int BATCH_SIZE = 64;
 
     while (running_) {
 
-        epoll_event events[16];
-        int nfds = epoll_wait(epoll_fd, events, 16, 100);
+        int processed = 0;
 
-        for (int i = 0; i < nfds; ++i) {
+        // ─── Batch drain SPSC queue (3.8: batch processing) ─────────
+        for (int b = 0; b < BATCH_SIZE; ++b) {
+            auto msg_opt = ipc_->gw_to_engine.try_pop();
 
-            int fd = events[i].data.fd;
+            if (!msg_opt) [[likely]] break;
 
-            if (fd == listen_fd) {
+            const IPCMessage& ipc_msg = *msg_opt;
+            const auto type = static_cast<MsgType>(ipc_msg.msg_type);
+            const uint32_t sid = ipc_msg.session_id;
 
-                int client_fd = accept(listen_fd, nullptr, nullptr);
+            switch (type) {
+            case MsgType::NEW_ORDER:
+                on_new_order(sid, *ipc_msg.as<NewOrder>());
+                break;
 
-                if (client_fd >= 0) {
+            case MsgType::CANCEL_ORDER:
+                on_cancel_order(sid, *ipc_msg.as<CancelOrder>());
+                break;
 
-                    set_nonblocking(client_fd);
+            case MsgType::MODIFY_ORDER:
+                on_modify_order(sid, *ipc_msg.as<ModifyOrder>());
+                break;
 
-                    epoll_event cev{};
-                    cev.events  = EPOLLIN;
-                    cev.data.fd = client_fd;
-
-                    epoll_ctl(epoll_fd,
-                              EPOLL_CTL_ADD,
-                              client_fd,
-                              &cev);
-
-                    gateway_sessions_[client_fd] =
-                        TcpRecvBuffer{};
-
-                    std::printf(
-                        "[ENGINE] Gateway connected (fd=%d)\n",
-                        client_fd);
-                }
-
-            } else {
-
-                auto& recv_buf =
-                    gateway_sessions_[fd];
-
-                ssize_t n =
-                    read(
-                        fd,
-                        recv_buf.write_ptr(),
-                        recv_buf.write_avail());
-
-                if (n < 0) {
-                    if (errno == EAGAIN ||
-                        errno == EWOULDBLOCK)
-                        continue;
-                }
-
-                if (n <= 0) {
-
-                    epoll_ctl(epoll_fd,
-                              EPOLL_CTL_DEL,
-                              fd,
-                              nullptr);
-
-                    close(fd);
-
-                    gateway_sessions_.erase(fd);
-
-                    if (gateway_sessions_.empty())
-                        std::printf(
-                            "[ENGINE] All gateways disconnected\n");
-
-                    std::printf(
-                        "[ENGINE] Gateway disconnected (fd=%d)\n",
-                        fd);
-
-                    continue;
-                }
-
-                recv_buf.commit(
-                    static_cast<size_t>(n));
-
-while (true) {
-
-    size_t msg_len = recv_buf.next_msg_len();
-
-    if (msg_len == 0)
-        break;
-
-    if (msg_len == SIZE_MAX) {
-        std::printf("[ENGINE] Protocol violation\n");
-        break;
-    }
-
-    auto [hdr, valid] =
-        Parser::peek_header(
-            recv_buf.read_ptr(),
-            recv_buf.readable());
-
-    if (!valid)
-        break;
-
-    switch (static_cast<MsgType>(hdr.msg_type)) {
-
-      case MsgType::NEW_ORDER: {
-
-    printf("[ENGINE] Received NEW_ORDER\n");
-
-    auto msg =
-        Parser::parse<NewOrder>(
-            recv_buf.read_ptr(),
-            recv_buf.readable());
-
-    if (msg)
-        on_new_order(fd, *msg);
-
-    break;
-}
-
-        case MsgType::CANCEL_ORDER: {
-            auto msg =
-                Parser::parse<CancelOrder>(
-                    recv_buf.read_ptr(),
-                    recv_buf.readable());
-
-            if (msg)
-                on_cancel_order(fd, *msg);
-            break;
-        }
-
-        case MsgType::MODIFY_ORDER: {
-            auto msg =
-                Parser::parse<ModifyOrder>(
-                    recv_buf.read_ptr(),
-                    recv_buf.readable());
-
-            if (msg)
-                on_modify_order(fd, *msg);
-            break;
-        }
-
-        default:
-            std::printf("[ENGINE] Unknown msg_type=%u\n", hdr.msg_type);
-            break;
-    }
-
-    recv_buf.consume(msg_len);
-}
+            default:
+                break;
             }
+
+            ++processed;
+        }
+
+        if (processed == 0) {
+            // No messages — spin-wait with CPU hint
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            _mm_pause();  // ~10 cycle pause, reduces power waste
+#endif
         }
     }
 
-    close(epoll_fd);
-    close(listen_fd);
+    std::printf("[ENGINE] Stopped.\n");
 }
+
+// ============================================================================
+//  Market Data Publication
+// ============================================================================
 
 void MatchingEngine::publish_trade(const TradeEvent& trade)
 {
-    if (!mdp_queue_) return;
+    if (!mdp_queue_) [[unlikely]] return;
 
     MDMessage msg{};
     msg.length = sizeof(TradeEvent);
-
-    std::memcpy(
-        msg.payload,
-        &trade,
-        sizeof(TradeEvent));
-
-    if (!mdp_queue_->try_push(msg)) {
-#ifndef NDEBUG
-        std::fprintf(stderr,
-            "[ENGINE] MDP queue full\n");
-#endif
-    }
+    std::memcpy(msg.payload, &trade, sizeof(TradeEvent));
+    mdp_queue_->try_push(msg);
 }
 
-void MatchingEngine::publish_book_update(
-    const OrderBookUpdate& update)
+void MatchingEngine::publish_book_update(const OrderBookUpdate& update)
 {
-    if (!mdp_queue_) return;
+    if (!mdp_queue_) [[unlikely]] return;
 
     MDMessage msg{};
     msg.length = sizeof(OrderBookUpdate);
-
-    std::memcpy(
-        msg.payload,
-        &update,
-        sizeof(OrderBookUpdate));
-
-    if (!mdp_queue_->try_push(msg)) {
-#ifndef NDEBUG
-        std::fprintf(stderr,
-            "[ENGINE] MDP queue full\n");
-#endif
-    }
+    std::memcpy(msg.payload, &update, sizeof(OrderBookUpdate));
+    mdp_queue_->try_push(msg);
 }
 
 } // namespace exchange

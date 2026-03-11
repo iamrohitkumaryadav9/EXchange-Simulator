@@ -1,31 +1,87 @@
 // ============================================================================
-//  gateway.cpp — Order Gateway implementation
+//  gateway.cpp — Order Gateway (Phase 3: SO_BUSY_POLL + SHM + CPU pinning)
+// ============================================================================
+//
+//  Hot paths:
+//    TCP:  TCP recv → validate → SPSC push (kernel busy-poll NIC)
+//    SHM:  SPSC poll → validate → SPSC push (zero-syscall end-to-end)
+//  Return:
+//    SPSC poll → route by session_id → TCP send or SHM SPSC push
+//
 // ============================================================================
 
 #include "gateway.h"
 #include <socket_utils.h>
 #include <timestamp.h>
 #include <serialization.h>
+#include <cpu_pinning.h>
 #include <cstdio>
 #include <cstring>
 #include <sys/epoll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 
 namespace exchange {
 
-Gateway::Gateway() = default;
+Gateway::Gateway() {
+    session_id_to_fd_.resize(1024, -1);
+    shm_clients_.resize(MAX_SHM_CLIENTS);
+}
 
 static uint32_t NEXT_SESSION_ID = 1;
 
-void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
+// ============================================================================
+//  Register an SHM client (co-located, zero-TCP)
+// ============================================================================
+uint32_t Gateway::register_shm_client(uint32_t client_id) {
+    std::string name = shm_client_name(client_id);
+    try {
+        auto* queues = init_shm<SHMClientQueues>(name.c_str(), false);
+        if (!queues) return 0;
 
-    std::printf("[GATEWAY] Starting on port %u, engine at %s\n",
-                client_port, engine_socket_path);
+        uint32_t sid = NEXT_SESSION_ID++;
 
-    engine_fd_ = connect_unix(engine_socket_path);
-    set_nonblocking(engine_fd_);
+        for (auto& slot : shm_clients_) {
+            if (!slot.active) {
+                slot.client_id  = client_id;
+                slot.session_id = sid;
+                slot.queues     = queues;
+                slot.active     = true;
 
-    std::printf("[GATEWAY] Connected to matching engine.\n");
+                queues->session_id = sid;
+                queues->connected.store(true, std::memory_order_release);
+
+                std::printf("[GATEWAY] SHM client %u registered (session=%u)\n",
+                            client_id, sid);
+                return sid;
+            }
+        }
+    } catch (...) {}
+
+    std::fprintf(stderr, "[GATEWAY] Failed to register SHM client %u\n", client_id);
+    return 0;
+}
+
+void Gateway::run(uint16_t client_port) {
+
+    std::printf("[GATEWAY] Starting on port %u\n",
+                static_cast<unsigned>(client_port));
+
+    // ─── Pin gateway to its designated core ─────────────────────────
+    pin_to_core(DEFAULT_CORES.gateway_acceptor);
+
+    // Attach to shared memory IPC queues (engine must create them first)
+    std::printf("[GATEWAY] Waiting for engine IPC queues...\n");
+    while (running_ || !ipc_) {
+        try {
+            ipc_ = init_ipc_queues(false);
+            if (ipc_) break;
+        } catch (...) {}
+        usleep(100'000);
+    }
+    std::printf("[GATEWAY] Connected to engine IPC queues!\n");
 
     int listen_fd = create_tcp_listener(client_port);
     int epoll_fd  = epoll_create1(0);
@@ -35,18 +91,17 @@ void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
     ev.data.fd = listen_fd;
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev);
 
-    ev.data.fd = engine_fd_;
-    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, engine_fd_, &ev);
-
     running_ = true;
 
-    std::printf("[GATEWAY] Listening for trader connections on port %u...\n",
-                client_port);
+    std::printf("[GATEWAY] Listening on port %u (core %d, SO_BUSY_POLL enabled)...\n",
+                static_cast<unsigned>(client_port),
+                get_current_core());
 
     while (running_) {
 
+        // ─── 1. Poll for TCP events (busy-poll, timeout=0) ──────────
         epoll_event events[64];
-        int nfds = epoll_wait(epoll_fd, events, 64, 100);
+        int nfds = epoll_wait(epoll_fd, events, 64, 0);
 
         for (int i = 0; i < nfds; ++i) {
 
@@ -55,11 +110,7 @@ void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
             if (fd == listen_fd) {
                 on_client_connect(epoll_fd, listen_fd);
             }
-            else if (fd == engine_fd_) {
-                on_engine_data(epoll_fd);
-            }
             else {
-
                 if (events[i].events & EPOLLIN)
                     on_client_data(epoll_fd, fd);
 
@@ -67,6 +118,12 @@ void Gateway::run(uint16_t client_port, const char* engine_socket_path) {
                     flush_client(epoll_fd, fd);
             }
         }
+
+        // ─── 2. Poll SHM clients for incoming orders ────────────────
+        poll_shm_clients();
+
+        // ─── 3. Poll engine SPSC queue for execution reports ────────
+        poll_engine_responses(epoll_fd);
     }
 }
 
@@ -85,46 +142,60 @@ void Gateway::on_client_connect(int epoll_fd, int listen_fd) {
     set_nonblocking(client_fd);
     set_tcp_nodelay(client_fd);
 
+    // ─── 3.4: Enable SO_BUSY_POLL on client TCP sockets ─────────────
+    // Kernel polls NIC for ~50µs before sleeping, reduces latency by 1-3µs
+    {
+        int busy_poll_us = 50;
+        setsockopt(client_fd, SOL_SOCKET, SO_BUSY_POLL,
+                   &busy_poll_us, sizeof(busy_poll_us));
+    }
+
     epoll_event ev{};
     ev.events = EPOLLIN;
     ev.data.fd = client_fd;
 
     epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
 
-    if (client_fd >= (int)sessions_.size())
-        sessions_.resize(client_fd + 1);
+    if (client_fd >= static_cast<int>(sessions_.size()))
+        sessions_.resize(static_cast<size_t>(client_fd) + 1);
 
     sessions_[client_fd] = ClientSession{};
     sessions_[client_fd].fd = client_fd;
     sessions_[client_fd].session_id = NEXT_SESSION_ID++;
 
-    std::printf("[GATEWAY] Client connected (fd=%d session=%u)\n",
-                client_fd,
-                sessions_[client_fd].session_id);
+    // O(1) session_id → fd routing table
+    uint32_t sid = sessions_[client_fd].session_id;
+    if (sid >= session_id_to_fd_.size())
+        session_id_to_fd_.resize(sid + 256, -1);
+    session_id_to_fd_[sid] = client_fd;
+
+    std::printf("[GATEWAY] TCP client connected (fd=%d session=%u SO_BUSY_POLL=50µs)\n",
+                client_fd, sessions_[client_fd].session_id);
 }
 
 void Gateway::on_client_data(int epoll_fd, int client_fd) {
 
-    if (client_fd >= (int)sessions_.size())
+    if (client_fd >= static_cast<int>(sessions_.size()))
         return;
 
     auto& session = sessions_[client_fd];
 
-    ssize_t n =
-        read(client_fd,
-             session.recv_buf.write_ptr(),
-             session.recv_buf.write_avail());
+    ssize_t n = read(client_fd,
+                     session.recv_buf.write_ptr(),
+                     session.recv_buf.write_avail());
 
-    if (n <= 0)
-        return;
+    if (n <= 0) return;
 
-    session.recv_buf.commit(n);
+    session.recv_buf.commit(static_cast<size_t>(n));
 
     while (true) {
 
         size_t msg_len = session.recv_buf.next_msg_len();
 
         if (msg_len == 0)
+            break;
+
+        if (msg_len == SIZE_MAX) [[unlikely]]
             break;
 
         auto [hdr, valid] =
@@ -135,35 +206,62 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
         if (!valid)
             break;
 
-        if (hdr.msg_type ==
-            static_cast<uint16_t>(MsgType::NEW_ORDER)) {
+        auto msg_type = static_cast<MsgType>(hdr.msg_type);
 
-            printf("[GATEWAY] Received NEW_ORDER\n");
-
-            auto msg =
-                Parser::parse<NewOrder>(
-                    session.recv_buf.read_ptr(),
-                    session.recv_buf.readable());
+        if (msg_type == MsgType::NEW_ORDER) {
+            auto msg = Parser::parse<NewOrder>(
+                session.recv_buf.read_ptr(),
+                session.recv_buf.readable());
 
             if (msg) {
+                if (!session.rate_limiter.try_consume()) [[unlikely]] {
+                    send_reject(epoll_fd, client_fd, msg->client_order_id,
+                                RejectReason::RATE_LIMIT_EXCEEDED);
+                } else {
+                    uint32_t lower = static_cast<uint32_t>(msg->client_order_id);
+                    session.original_ids[lower] = msg->client_order_id;
 
-                printf("[GATEWAY] Validation passed\n");
+                    uint64_t masked =
+                        (static_cast<uint64_t>(session.session_id) << 32) | lower;
+                    msg->client_order_id = masked;
 
-                uint32_t lower =
-                    static_cast<uint32_t>(msg->client_order_id);
+                    forward_to_engine(MsgType::NEW_ORDER, session.session_id,
+                                      &(*msg), sizeof(NewOrder));
+                }
+            }
+        }
+        else if (msg_type == MsgType::CANCEL_ORDER) {
+            auto msg = Parser::parse<CancelOrder>(
+                session.recv_buf.read_ptr(),
+                session.recv_buf.readable());
 
-                session.original_ids[lower] =
-                    msg->client_order_id;
+            if (msg) {
+                uint32_t lower = static_cast<uint32_t>(msg->client_order_id);
+                session.original_ids[lower] = msg->client_order_id;
 
                 uint64_t masked =
-                    (static_cast<uint64_t>(session.session_id) << 32)
-                    | lower;
-
+                    (static_cast<uint64_t>(session.session_id) << 32) | lower;
                 msg->client_order_id = masked;
 
-                forward_to_engine(
-                    session.recv_buf.read_ptr(),
-                    msg_len);
+                forward_to_engine(MsgType::CANCEL_ORDER, session.session_id,
+                                  &(*msg), sizeof(CancelOrder));
+            }
+        }
+        else if (msg_type == MsgType::MODIFY_ORDER) {
+            auto msg = Parser::parse<ModifyOrder>(
+                session.recv_buf.read_ptr(),
+                session.recv_buf.readable());
+
+            if (msg) {
+                uint32_t lower = static_cast<uint32_t>(msg->client_order_id);
+                session.original_ids[lower] = msg->client_order_id;
+
+                uint64_t masked =
+                    (static_cast<uint64_t>(session.session_id) << 32) | lower;
+                msg->client_order_id = masked;
+
+                forward_to_engine(MsgType::MODIFY_ORDER, session.session_id,
+                                  &(*msg), sizeof(ModifyOrder));
             }
         }
 
@@ -171,108 +269,133 @@ void Gateway::on_client_data(int epoll_fd, int client_fd) {
     }
 }
 
-void Gateway::on_engine_data(int epoll_fd) {
+// ============================================================================
+//  Poll SHM clients for incoming orders (3.1: SHM mode)
+// ============================================================================
+void Gateway::poll_shm_clients() {
+    for (auto& slot : shm_clients_) {
+        if (!slot.active || !slot.queues) continue;
 
-    ssize_t n =
-        read(engine_fd_,
-             engine_recv_buf_.write_ptr(),
-             engine_recv_buf_.write_avail());
+        // Drain up to 16 messages per SHM client per poll cycle
+        for (int batch = 0; batch < 16; ++batch) {
+            auto msg_opt = slot.queues->trader_to_gw.try_pop();
+            if (!msg_opt) break;
 
-    if (n <= 0)
-        return;
+            const IPCMessage& ipc_msg = *msg_opt;
+            const auto type = static_cast<MsgType>(ipc_msg.msg_type);
 
-    engine_recv_buf_.commit(n);
-
-    while (true) {
-
-        size_t msg_len = engine_recv_buf_.next_msg_len();
-
-        if (msg_len == 0)
-            break;
-
-        auto msg =
-            Parser::parse<ExecutionReport>(
-                engine_recv_buf_.read_ptr(),
-                engine_recv_buf_.readable());
-
-        if (msg) {
-
-            printf("[GATEWAY] Received execution report from engine\n");
-
-            uint64_t masked = msg->client_order_id;
-
-            uint32_t session_id =
-                static_cast<uint32_t>(masked >> 32);
-
-            uint32_t lower =
-                static_cast<uint32_t>(masked);
-
-            int client_fd = -1;
-
-            for (auto& s : sessions_) {
-                if (s.session_id == session_id) {
-                    client_fd = s.fd;
-                    break;
-                }
-            }
-
-            if (client_fd != -1) {
-
-                auto& session = sessions_[client_fd];
-
-                auto it =
-                    session.original_ids.find(lower);
-
-                uint64_t restored =
-                    (it != session.original_ids.end())
-                    ? it->second
-                    : lower;
-
-                if (it != session.original_ids.end())
-                    session.original_ids.erase(it);
-
-                alignas(64) uint8_t send_buf[256];
-
-                memcpy(send_buf,
-                       engine_recv_buf_.read_ptr(),
-                       msg_len);
-
-                ExecutionReport* rpt =
-                    reinterpret_cast<ExecutionReport*>(
-                        send_buf + sizeof(MessageHeader));
-
-                rpt->client_order_id = restored;
-
-                printf("[GATEWAY] Forwarding execution report to client fd=%d\n",
-                       client_fd);
-
-                enqueue_send(epoll_fd,
-                             client_fd,
-                             send_buf,
-                             msg_len);
-            }
+            // Forward to engine SPSC queue with the SHM client's session_id
+            forward_to_engine(type, slot.session_id,
+                              ipc_msg.payload, ipc_msg.msg_len);
         }
-
-        engine_recv_buf_.consume(msg_len);
     }
 }
 
-void Gateway::enqueue_send(int epoll_fd,
-                           int client_fd,
-                           const void* data,
-                           size_t len) {
+// ============================================================================
+//  Poll engine SPSC queue for execution reports (batch processing)
+// ============================================================================
+void Gateway::poll_engine_responses(int epoll_fd) {
+    if (!ipc_) [[unlikely]] return;
+
+    // Batch drain up to 64 messages per poll cycle
+    for (int batch = 0; batch < 64; ++batch) {
+        auto msg_opt = ipc_->engine_to_gw.try_pop();
+        if (!msg_opt) break;
+
+        const IPCMessage& ipc_msg = *msg_opt;
+
+        if (static_cast<MsgType>(ipc_msg.msg_type) != MsgType::EXECUTION_REPORT)
+            continue;
+
+        const auto* rpt = ipc_msg.as<ExecutionReport>();
+        uint32_t session_id = ipc_msg.session_id;
+
+        // ─── Check if this goes to a SHM client ────────────────────
+        bool routed_to_shm = false;
+        for (auto& slot : shm_clients_) {
+            if (slot.active && slot.session_id == session_id && slot.queues) {
+                // Push exec report directly to the SHM client's queue
+                IPCMessage reply{};
+                reply.msg_type   = ipc_msg.msg_type;
+                reply.msg_len    = ipc_msg.msg_len;
+                reply.session_id = session_id;
+                std::memcpy(reply.payload, ipc_msg.payload, ipc_msg.msg_len);
+                slot.queues->gw_to_trader.try_push(reply);
+                routed_to_shm = true;
+                break;
+            }
+        }
+        if (routed_to_shm) continue;
+
+        // ─── Route to TCP client ───────────────────────────────────
+        uint64_t masked = rpt->client_order_id;
+        uint32_t lower = static_cast<uint32_t>(masked);
+
+        int client_fd = -1;
+        if (session_id < session_id_to_fd_.size())
+            client_fd = session_id_to_fd_[session_id];
+
+        if (client_fd < 0 || client_fd >= static_cast<int>(sessions_.size()))
+            continue;
+
+        auto& session = sessions_[client_fd];
+
+        auto it = session.original_ids.find(lower);
+        uint64_t restored = (it != session.original_ids.end())
+            ? it->second : lower;
+
+        if (it != session.original_ids.end()) {
+            if (rpt->exec_type == ExecType::REJECTED ||
+                rpt->exec_type == ExecType::CANCELED ||
+                rpt->exec_type == ExecType::FILL) {
+                session.original_ids.erase(it);
+            }
+        }
+
+        alignas(64) uint8_t send_buf[sizeof(ExecutionReport)];
+        std::memcpy(send_buf, rpt, sizeof(ExecutionReport));
+
+        auto* out_rpt = reinterpret_cast<ExecutionReport*>(send_buf);
+        out_rpt->client_order_id = restored;
+        out_rpt->header.msg_type = static_cast<uint16_t>(MsgType::EXECUTION_REPORT);
+        out_rpt->header.msg_len  = sizeof(ExecutionReport);
+
+        enqueue_send(epoll_fd, client_fd, send_buf, sizeof(ExecutionReport));
+    }
+}
+
+// ============================================================================
+//  Forward order to engine via SPSC queue (zero syscalls)
+// ============================================================================
+void Gateway::forward_to_engine(MsgType type, uint32_t session_id,
+                                const void* msg, size_t len) {
+    if (!ipc_) [[unlikely]] return;
+
+    IPCMessage ipc_msg{};
+    ipc_msg.msg_type   = static_cast<uint16_t>(type);
+    ipc_msg.msg_len    = static_cast<uint16_t>(len);
+    ipc_msg.session_id = session_id;
+    std::memcpy(ipc_msg.payload, msg, len);
+
+    if (!ipc_->gw_to_engine.try_push(ipc_msg)) [[unlikely]] {
+#ifdef EXCHANGE_DEBUG
+        std::fprintf(stderr, "[GATEWAY] IPC queue full!\n");
+#endif
+    }
+}
+
+void Gateway::enqueue_send(int epoll_fd, int client_fd,
+                           const void* data, size_t len) {
 
     auto& session = sessions_[client_fd];
 
-    const uint8_t* p =
-        static_cast<const uint8_t*>(data);
-
+    const uint8_t* p = static_cast<const uint8_t*>(data);
     session.send_queue.emplace_back(p, p + len);
 
     flush_client(epoll_fd, client_fd);
 }
 
-void Gateway::flush_client(int epoll_fd, int client_fd) {
+void Gateway::flush_client(int /*epoll_fd*/, int client_fd) {
 
     auto& session = sessions_[client_fd];
 
@@ -280,19 +403,13 @@ void Gateway::flush_client(int epoll_fd, int client_fd) {
 
         auto& msg = session.send_queue.front();
 
-        ssize_t sent =
-            write(client_fd,
-                  msg.data(),
-                  msg.size());
+        ssize_t sent = write(client_fd, msg.data(), msg.size());
 
         if (sent < 0)
             return;
 
-        if ((size_t)sent < msg.size()) {
-
-            msg.erase(msg.begin(),
-                      msg.begin() + sent);
-
+        if (static_cast<size_t>(sent) < msg.size()) {
+            msg.erase(msg.begin(), msg.begin() + sent);
             return;
         }
 
@@ -300,16 +417,24 @@ void Gateway::flush_client(int epoll_fd, int client_fd) {
     }
 }
 
-void Gateway::forward_to_engine(const void* msg,
-                                size_t len) {
+bool Gateway::validate_order(const NewOrder& msg) {
+    if (msg.price <= 0) return false;
+    if (msg.quantity == 0 || msg.quantity > 1'000'000) return false;
+    if (msg.symbol_id == 0 || msg.symbol_id >= 16) return false;
+    return true;
+}
 
-    ssize_t sent =
-        write(engine_fd_, msg, len);
+void Gateway::send_reject(int epoll_fd, int client_fd,
+                          uint64_t client_order_id, RejectReason reason) {
+    ExecutionReport rpt{};
+    rpt.header.msg_type = static_cast<uint16_t>(MsgType::EXECUTION_REPORT);
+    rpt.header.msg_len  = sizeof(ExecutionReport);
+    rpt.header.timestamp_ns = clock_ns();
+    rpt.client_order_id = client_order_id;
+    rpt.exec_type       = ExecType::REJECTED;
+    rpt.reject_reason   = reason;
 
-    if (sent < 0)
-        printf("[GATEWAY] ENGINE WRITE FAILED errno=%d\n", errno);
-    else
-        printf("[GATEWAY] Forwarded order to engine\n");
+    enqueue_send(epoll_fd, client_fd, &rpt, sizeof(ExecutionReport));
 }
 
 } // namespace exchange
