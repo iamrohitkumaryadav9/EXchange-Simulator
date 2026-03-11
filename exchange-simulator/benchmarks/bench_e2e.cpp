@@ -14,11 +14,13 @@
 
 #include "order_book.h"
 #include <ipc_queue.h>
+#include <serialization.h>
 #include <timestamp.h>
 #include <cstdio>
 #include <cstdint>
 #include <random>
 #include <vector>
+#include <array>
 #include <algorithm>
 #include <string>
 #include <cstring>
