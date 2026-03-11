@@ -379,10 +379,23 @@ void Gateway::forward_to_engine(MsgType type, uint32_t session_id,
 
     if (!ipc_->gw_to_engine.try_push(ipc_msg)) [[unlikely]] {
 #ifdef EXCHANGE_DEBUG
-        std::fprintf(stderr, "[GATEWAY] IPC queue full!\n");
+        std::fprintf(stderr, "[GATEWAY] IPC queue full! Dropping message.\n");
 #endif
     }
+
+    // ─── Queue fullness monitoring (periodic) ───────────────────────
+    static uint32_t check_counter = 0;
+    if ((++check_counter & 0xFFFF) == 0) [[unlikely]] {
+        size_t fill = ipc_->gw_to_engine.size();
+        size_t cap  = ipc_->gw_to_engine.capacity();
+        if (fill > (cap * 3) / 4) {
+            std::fprintf(stderr,
+                "[GATEWAY] WARNING: IPC queue fill level %zu/%zu (%.1f%%)\n",
+                fill, cap, 100.0 * static_cast<double>(fill) / static_cast<double>(cap));
+        }
+    }
 }
+
 
 void Gateway::enqueue_send(int epoll_fd, int client_fd,
                            const void* data, size_t len) {

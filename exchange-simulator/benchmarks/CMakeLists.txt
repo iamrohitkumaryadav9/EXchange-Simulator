@@ -25,3 +25,14 @@ target_include_directories(bench_e2e PRIVATE
 )
 
 target_link_libraries(bench_e2e PRIVATE pthread rt)
+
+# SPSC IPC queue latency/throughput benchmark
+add_executable(bench_spsc_ipc
+    bench_spsc_ipc.cpp
+)
+
+target_include_directories(bench_spsc_ipc PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_spsc_ipc PRIVATE pthread)

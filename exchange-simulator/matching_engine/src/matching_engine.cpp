@@ -232,19 +232,21 @@ void MatchingEngine::run()
     // ─── Main event loop: pure userspace, no kernel involvement ─────
     //     Batch processing: drain up to 64 messages per iteration
     //     for maximum throughput under load.
+    //     Uses pointer-based try_pop to avoid std::optional overhead.
     static constexpr int BATCH_SIZE = 64;
+
+    // Pre-allocated message buffer — avoids stack allocation per iteration
+    alignas(CACHE_LINE_SIZE) IPCMessage ipc_msg{};
 
     while (running_) {
 
         int processed = 0;
 
-        // ─── Batch drain SPSC queue (3.8: batch processing) ─────────
+        // ─── Batch drain SPSC queue (pointer-based, zero-copy) ──────
         for (int b = 0; b < BATCH_SIZE; ++b) {
-            auto msg_opt = ipc_->gw_to_engine.try_pop();
+            if (!ipc_->gw_to_engine.try_pop(&ipc_msg)) [[likely]]
+                break;
 
-            if (!msg_opt) [[likely]] break;
-
-            const IPCMessage& ipc_msg = *msg_opt;
             const auto type = static_cast<MsgType>(ipc_msg.msg_type);
             const uint32_t sid = ipc_msg.session_id;
 
