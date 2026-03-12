@@ -30,6 +30,17 @@ Gateway::Gateway() {
     shm_clients_.resize(MAX_SHM_CLIENTS);
 }
 
+void Gateway::init_journal(const std::string& path) {
+    journal_ = new JournalWriter(path);
+    std::printf("[GATEWAY] Journal initialized: %s\n", path.c_str());
+}
+
+void Gateway::init_risk(uint32_t max_accounts) {
+    risk_ = new RiskEngine(max_accounts);
+    std::printf("[GATEWAY] Risk engine initialized (%u accounts)\n",
+                max_accounts);
+}
+
 static uint32_t NEXT_SESSION_ID = 1;
 
 // ============================================================================
@@ -406,6 +417,25 @@ void Gateway::forward_to_shard(MsgType type, uint32_t session_id,
     uint32_t shard_id = symbol_to_shard(symbol_id);
 
     if (!shard_ctx_.shards[shard_id]) [[unlikely]] return;
+
+    // ─── Journal: append before matching (crash recovery) ───────────
+    if (journal_) [[likely]] {
+        journal_->append(type, shard_id, msg,
+                         static_cast<uint16_t>(len));
+    }
+
+    // ─── Risk check (for new orders only) ───────────────────────────
+    if (risk_ && type == MsgType::NEW_ORDER) [[likely]] {
+        const auto* order = static_cast<const NewOrder*>(msg);
+        uint32_t acct = session_id;  // session maps to account
+        auto reject = risk_->check_order(
+            acct, order->symbol_id,
+            order->side, order->price, order->quantity);
+        if (reject != RiskRejectReason::NONE) [[unlikely]] {
+            // Order rejected by risk engine — do not forward to shard
+            return;
+        }
+    }
 
     IPCMessage ipc_msg{};
     ipc_msg.msg_type   = static_cast<uint16_t>(type);

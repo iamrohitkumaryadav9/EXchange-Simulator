@@ -11,7 +11,7 @@ target_include_directories(bench_orderbook PRIVATE
     ${CMAKE_SOURCE_DIR}/shared_protocol/include
 )
 
-target_link_libraries(bench_orderbook PRIVATE pthread)
+target_link_libraries(bench_orderbook PRIVATE shared_protocol pthread)
 
 # End-to-end pipeline benchmark: full SPSC pipeline latency
 add_executable(bench_e2e
@@ -24,7 +24,7 @@ target_include_directories(bench_e2e PRIVATE
     ${CMAKE_SOURCE_DIR}/shared_protocol/include
 )
 
-target_link_libraries(bench_e2e PRIVATE pthread rt)
+target_link_libraries(bench_e2e PRIVATE shared_protocol pthread rt)
 
 # SPSC IPC queue latency/throughput benchmark
 add_executable(bench_spsc_ipc
@@ -35,7 +35,7 @@ target_include_directories(bench_spsc_ipc PRIVATE
     ${CMAKE_SOURCE_DIR}/shared_protocol/include
 )
 
-target_link_libraries(bench_spsc_ipc PRIVATE pthread)
+target_link_libraries(bench_spsc_ipc PRIVATE shared_protocol pthread)
 
 # Sharding throughput benchmark: multi-shard parallel scaling
 add_executable(bench_sharding
@@ -49,4 +49,15 @@ target_include_directories(bench_sharding PRIVATE
     ${CMAKE_SOURCE_DIR}/shared_protocol/include
 )
 
-target_link_libraries(bench_sharding PRIVATE pthread rt)
+target_link_libraries(bench_sharding PRIVATE shared_protocol pthread rt)
+
+# Journal append throughput + latency benchmark
+add_executable(bench_journal
+    bench_journal.cpp
+)
+
+target_include_directories(bench_journal PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_journal PRIVATE shared_protocol pthread rt)

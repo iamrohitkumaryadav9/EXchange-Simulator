@@ -45,3 +45,27 @@ target_include_directories(test_shard_integration PRIVATE
 )
 target_link_libraries(test_shard_integration PRIVATE shared_protocol pthread rt)
 add_test(NAME test_shard_integration COMMAND test_shard_integration)
+
+# ─── Unit test for write-ahead journal ───────────────────────────────────────
+add_executable(test_journal
+    unit/test_journal.cpp
+)
+target_link_libraries(test_journal PRIVATE shared_protocol pthread rt)
+add_test(NAME test_journal COMMAND test_journal)
+
+# ─── Unit test for risk engine ───────────────────────────────────────────────
+add_executable(test_risk_engine
+    unit/test_risk_engine.cpp
+)
+target_include_directories(test_risk_engine PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+)
+target_link_libraries(test_risk_engine PRIVATE shared_protocol pthread)
+add_test(NAME test_risk_engine COMMAND test_risk_engine)
+
+# ─── Unit test for kernel bypass ─────────────────────────────────────────────
+add_executable(test_kernel_bypass
+    unit/test_kernel_bypass.cpp
+)
+target_link_libraries(test_kernel_bypass PRIVATE shared_protocol pthread)
+add_test(NAME test_kernel_bypass COMMAND test_kernel_bypass)

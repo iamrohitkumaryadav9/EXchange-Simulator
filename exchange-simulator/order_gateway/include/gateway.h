@@ -29,6 +29,8 @@
 #include <shard_config.h>
 #include <rate_limiter.h>
 #include <shm_client.h>
+#include <journal.h>
+#include <risk_engine.h>
 
 namespace exchange {
 
@@ -81,6 +83,18 @@ private:
     static constexpr size_t MAX_SHM_CLIENTS = 64;
     std::vector<SHMClientSlot> shm_clients_;
 
+    // ─── Production upgrades ────────────────────────────────────────
+    JournalWriter* journal_ = nullptr;
+    RiskEngine*    risk_    = nullptr;
+
+public:
+    // Initialize journal (call before run())
+    void init_journal(const std::string& path);
+
+    // Initialize risk engine (call before run())
+    void init_risk(uint32_t max_accounts);
+
+private:
     // Handle new TCP client connection
     void on_client_connect(int epoll_fd, int listen_fd);
 
