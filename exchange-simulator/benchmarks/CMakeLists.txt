@@ -61,3 +61,16 @@ target_include_directories(bench_journal PRIVATE
 )
 
 target_link_libraries(bench_journal PRIVATE shared_protocol pthread rt)
+
+# Disruptor pipeline latency + throughput benchmark
+add_executable(bench_disruptor
+    bench_disruptor.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+
+target_include_directories(bench_disruptor PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_disruptor PRIVATE shared_protocol pthread rt)

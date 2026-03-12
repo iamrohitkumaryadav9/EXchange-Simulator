@@ -69,3 +69,23 @@ add_executable(test_kernel_bypass
 )
 target_link_libraries(test_kernel_bypass PRIVATE shared_protocol pthread)
 add_test(NAME test_kernel_bypass COMMAND test_kernel_bypass)
+
+# ─── Unit test for event ring buffer & sequence barriers ─────────────────────
+add_executable(test_event_ring_buffer
+    unit/test_event_ring_buffer.cpp
+)
+target_include_directories(test_event_ring_buffer PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+)
+target_link_libraries(test_event_ring_buffer PRIVATE shared_protocol pthread)
+add_test(NAME test_event_ring_buffer COMMAND test_event_ring_buffer)
+
+# ─── Integration test for disruptor pipeline ─────────────────────────────────
+add_executable(test_disruptor_pipeline
+    unit/test_disruptor_pipeline.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+target_include_directories(test_disruptor_pipeline PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+)
+target_link_libraries(test_disruptor_pipeline PRIVATE shared_protocol pthread rt)
