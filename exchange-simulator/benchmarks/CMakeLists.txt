@@ -85,3 +85,16 @@ target_include_directories(bench_numa_locality PRIVATE
 )
 
 target_link_libraries(bench_numa_locality PRIVATE shared_protocol pthread)
+
+# Event batching benchmark: single vs batched pipeline performance
+add_executable(bench_event_batching
+    bench_event_batching.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+
+target_include_directories(bench_event_batching PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_event_batching PRIVATE shared_protocol pthread rt)
