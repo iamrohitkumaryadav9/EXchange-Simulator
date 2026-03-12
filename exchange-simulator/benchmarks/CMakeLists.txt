@@ -111,3 +111,16 @@ target_include_directories(bench_replay_validation PRIVATE
 )
 
 target_link_libraries(bench_replay_validation PRIVATE shared_protocol pthread rt)
+
+# Shard horizontal scaling benchmark
+add_executable(bench_shard_scaling
+    bench_shard_scaling.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+
+target_include_directories(bench_shard_scaling PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_shard_scaling PRIVATE shared_protocol pthread)
