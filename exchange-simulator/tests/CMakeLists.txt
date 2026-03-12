@@ -26,3 +26,22 @@ target_sources(test_order_book PRIVATE
 )
 target_link_libraries(test_order_book PRIVATE shared_protocol)
 add_test(NAME test_order_book COMMAND test_order_book)
+
+# ─── Unit test for symbol router ─────────────────────────────────────────────
+add_executable(test_symbol_router
+    unit/test_symbol_router.cpp
+)
+target_link_libraries(test_symbol_router PRIVATE shared_protocol)
+add_test(NAME test_symbol_router COMMAND test_symbol_router)
+
+# ─── Integration test for shard matching ─────────────────────────────────────
+add_executable(test_shard_integration
+    unit/test_shard_integration.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/matching_engine_shard.cpp
+    ${CMAKE_SOURCE_DIR}/matching_engine/src/order_book.cpp
+)
+target_include_directories(test_shard_integration PRIVATE
+    ${CMAKE_SOURCE_DIR}/matching_engine/include
+)
+target_link_libraries(test_shard_integration PRIVATE shared_protocol pthread rt)
+add_test(NAME test_shard_integration COMMAND test_shard_integration)

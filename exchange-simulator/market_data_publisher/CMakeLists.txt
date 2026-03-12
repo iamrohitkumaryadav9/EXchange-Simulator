@@ -13,4 +13,5 @@ target_link_libraries(market_data_publisher
     PRIVATE
         shared_protocol
         pthread
+        rt
 )

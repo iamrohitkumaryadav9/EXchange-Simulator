@@ -13,4 +13,5 @@ target_link_libraries(order_gateway
     PRIVATE
         shared_protocol
         pthread
+        rt
 )

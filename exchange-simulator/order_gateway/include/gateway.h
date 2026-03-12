@@ -1,17 +1,21 @@
 #pragma once
 // ============================================================================
-//  gateway.h — Order Gateway: TCP + SHM front-end + SPSC IPC to Engine
+//  gateway.h — Order Gateway: TCP + SHM front-end + Sharded SPSC IPC
 // ============================================================================
 //
-//  Architecture:
-//    Trader Clients ←(TCP or SHM)→ Gateway ←(SPSC shared memory)→ Engine
+//  Architecture (sharded):
+//    Trader Clients ←(TCP or SHM)→ Gateway ←(N SPSC queues)→ Shard[0..N-1]
 //
 //  The gateway:
 //    1. Accepts TCP connections AND SHM connections from trader clients
 //    2. Validates and rate-limits incoming orders
-//    3. Pushes validated orders to gw_to_engine SPSC queue
-//    4. Polls engine_to_gw SPSC queue for execution reports
-//    5. Routes execution reports back to the correct client (TCP or SHM)
+//    3. Routes orders to the correct shard via symbol_to_shard(symbol_id)
+//    4. Pushes validated orders to shard-specific gw_to_shard SPSC queue
+//    5. Polls ALL shard_to_gw SPSC queues for execution reports
+//    6. Routes execution reports back to the correct client (TCP or SHM)
+//
+//  The routing is deterministic and branchless:
+//    shard_id = symbol_id & (NUM_SHARDS - 1)   // single AND instruction
 //
 // ============================================================================
 
@@ -21,7 +25,8 @@
 #include <deque>
 #include <messages.h>
 #include <serialization.h>
-#include <ipc_queue.h>
+#include <sharded_ipc.h>
+#include <shard_config.h>
 #include <rate_limiter.h>
 #include <shm_client.h>
 
@@ -63,8 +68,8 @@ public:
 private:
     bool running_ = false;
 
-    // IPC queues to matching engine (shared memory)
-    IPCQueues* ipc_ = nullptr;
+    // ─── Sharded IPC: one SPSC queue pair per shard ─────────────────
+    GatewayShardContext shard_ctx_{};
 
     // TCP client sessions (indexed by fd for O(1) access)
     std::vector<ClientSession> sessions_;
@@ -82,15 +87,16 @@ private:
     // Handle data from a TCP client
     void on_client_data(int epoll_fd, int client_fd);
 
-    // Poll engine SPSC queue for execution reports
+    // Poll ALL shard SPSC queues for execution reports
     void poll_engine_responses(int epoll_fd);
 
     // Poll SHM clients for incoming orders
     void poll_shm_clients();
 
-    // Forward validated order to engine via SPSC queue
-    void forward_to_engine(MsgType type, uint32_t session_id,
-                           const void* msg, size_t len);
+    // Forward validated order to the correct shard via symbol-based routing
+    void forward_to_shard(MsgType type, uint32_t session_id,
+                          uint32_t symbol_id,
+                          const void* msg, size_t len);
 
     // Enqueue message to TCP client send queue
     void enqueue_send(int epoll_fd, int client_fd, const void* data, size_t len);
