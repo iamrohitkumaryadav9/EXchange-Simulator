@@ -42,6 +42,7 @@
 #include <routing_stage.h>
 #include <matching_stage.h>
 #include <market_data_stage.h>
+#include <numa_allocator.h>
 
 namespace exchange {
 
@@ -59,8 +60,15 @@ public:
                       DisruptorCoreLayout cores = DISRUPTOR_CORES)
         : cores_(cores)
     {
-        // ── 1. Create ring buffer (pre-allocated, page-aligned) ─────
-        ring_ = std::make_unique<EventRingBuffer<RingSize>>();
+        // ── 1. Create ring buffer on gateway's NUMA node ─────────────
+        {
+            constexpr size_t ring_bytes = sizeof(EventRingBuffer<RingSize>);
+            void* ring_mem = numa_alloc_local(ring_bytes, cores_.gateway);
+            auto* ring_ptr = new (ring_mem) EventRingBuffer<RingSize>();
+            ring_ = std::unique_ptr<EventRingBuffer<RingSize>,
+                                    NumaRingDeleter<RingSize>>(
+                ring_ptr, NumaRingDeleter<RingSize>{ring_bytes});
+        }
         ring_->prefault();
 
         // ── 2. producer_cursor_ is a member — it lives here ─────────
@@ -231,6 +239,18 @@ public:
     }
 
 private:
+    // ── NUMA-aware ring buffer deleter ───────────────────────────
+    template <size_t RS>
+    struct NumaRingDeleter {
+        size_t alloc_size = 0;
+        void operator()(EventRingBuffer<RS>* ptr) const noexcept {
+            if (ptr) {
+                ptr->~EventRingBuffer<RS>();
+                numa_free_local(ptr, alloc_size);
+            }
+        }
+    };
+
     DisruptorCoreLayout cores_;
     bool running_ = false;
 
@@ -238,8 +258,9 @@ private:
     // publish_event(). RiskStage reads this as its upstream barrier.
     SequenceCursor producer_cursor_;
 
-    // Ring buffer (heap-allocated due to large size)
-    std::unique_ptr<EventRingBuffer<RingSize>> ring_;
+    // Ring buffer (NUMA-allocated on gateway's node)
+    std::unique_ptr<EventRingBuffer<RingSize>,
+                    NumaRingDeleter<RingSize>> ring_;
 
     // Producer (writes into ring, checks md_stage for backpressure)
     std::unique_ptr<GatewayProducer<RingSize>> producer_;

@@ -16,6 +16,7 @@
 #include "matching_engine_shard.h"
 #include <timestamp.h>
 #include <cpu_pinning.h>
+#include <numa_allocator.h>
 #include <cstdio>
 #include <cstring>
 
@@ -225,6 +226,9 @@ void MatchingEngineShard::run()
 
     // ─── Pin to dedicated isolated core ─────────────────────────────
     pin_to_core(SHARD_CORES.shard_core(shard_id_));
+
+    // ─── Bind memory policy to local NUMA node ─────────────────────
+    numa_bind_thread(SHARD_CORES.shard_core(shard_id_));
 
     // ─── Create per-shard IPC queues (shard is the creator) ─────────
     ipc_ = init_shard_ipc(shard_id_, true);

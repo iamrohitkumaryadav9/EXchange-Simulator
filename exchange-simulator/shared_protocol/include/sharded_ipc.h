@@ -39,6 +39,7 @@
 #include <ipc_queue.h>
 #include <shm_utils.h>
 #include <shard_config.h>
+#include <numa_allocator.h>
 
 namespace exchange {
 
@@ -80,6 +81,24 @@ using ShardMDPQueue = SPSCQueue<MDMessage, SHARD_MDP_QUEUE_CAPACITY>;
 inline ShardIPCQueues* init_shard_ipc(uint32_t shard_id, bool create) {
     std::string name = shm_name_shard_ipc(shard_id);
     return init_shm<ShardIPCQueues>(name.c_str(), create);
+}
+
+// ─── NUMA-aware variant: allocate IPC queues on shard's NUMA node ──────────
+//
+//  Falls back to standard init_shard_ipc() if NUMA allocation fails.
+//  Call during shard startup after pin_to_core().
+//
+inline ShardIPCQueues* init_shard_ipc_numa(uint32_t shard_id, bool create,
+                                            int cpu_core) {
+    // Try NUMA-local allocation first
+    void* mem = numa_alloc_local(sizeof(ShardIPCQueues), cpu_core);
+    if (mem) {
+        auto* queues = new (mem) ShardIPCQueues{};
+        numa_prefault(queues, sizeof(ShardIPCQueues));
+        return queues;
+    }
+    // Fallback to SHM-based allocation
+    return init_shard_ipc(shard_id, create);
 }
 
 // Create or attach to per-shard MDP queue

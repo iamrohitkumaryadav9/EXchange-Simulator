@@ -41,6 +41,7 @@
 
 // mmap / munmap
 #include <sys/mman.h>
+#include <numa_allocator.h>
 
 namespace exchange {
 
@@ -101,30 +102,74 @@ public:
         }
     }
 
+    // ─── NUMA-aware constructor ─────────────────────────────────────
+    //
+    //  Allocates on the NUMA node local to cpu_core.
+    //  Call during initialization only (e.g. shard constructor).
+    //
+    AlignedArray(size_t count, int cpu_core)
+        : size_(count), numa_allocated_(true)
+    {
+        if (count == 0) return;
+
+        size_t bytes = count * sizeof(T);
+
+        // Round up to 2MB boundary for alignment parity with mmap path
+        constexpr size_t HUGE_PAGE = 2UL * 1024 * 1024;
+        size_t alloc_bytes = (bytes + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
+        alloc_bytes_ = alloc_bytes;
+
+        void* ptr = numa_alloc_local(alloc_bytes, cpu_core);
+        if (!ptr) {
+            throw std::bad_alloc();
+        }
+
+        data_ = static_cast<T*>(ptr);
+
+        // Value-initialize all elements
+        for (size_t i = 0; i < count; ++i) {
+            new (&data_[i]) T{};
+        }
+
+        // Prefault onto the local NUMA node
+        numa_prefault(data_, alloc_bytes);
+    }
+
     ~AlignedArray() {
         if (data_) {
-            ::munmap(data_, alloc_bytes_);
+            if (numa_allocated_) {
+                numa_free_local(data_, alloc_bytes_);
+            } else {
+                ::munmap(data_, alloc_bytes_);
+            }
         }
     }
 
     // Move-only
     AlignedArray(AlignedArray&& o) noexcept
-        : data_(o.data_), size_(o.size_), alloc_bytes_(o.alloc_bytes_)
+        : data_(o.data_), size_(o.size_), alloc_bytes_(o.alloc_bytes_),
+          numa_allocated_(o.numa_allocated_)
     {
         o.data_ = nullptr;
         o.size_ = 0;
         o.alloc_bytes_ = 0;
+        o.numa_allocated_ = false;
     }
 
     AlignedArray& operator=(AlignedArray&& o) noexcept {
         if (this != &o) {
-            if (data_) ::munmap(data_, alloc_bytes_);
+            if (data_) {
+                if (numa_allocated_) numa_free_local(data_, alloc_bytes_);
+                else                 ::munmap(data_, alloc_bytes_);
+            }
             data_ = o.data_;
             size_ = o.size_;
             alloc_bytes_ = o.alloc_bytes_;
+            numa_allocated_ = o.numa_allocated_;
             o.data_ = nullptr;
             o.size_ = 0;
             o.alloc_bytes_ = 0;
+            o.numa_allocated_ = false;
         }
         return *this;
     }
@@ -149,9 +194,10 @@ public:
     }
 
 private:
-    T*     data_       = nullptr;
-    size_t size_       = 0;
-    size_t alloc_bytes_= 0;
+    T*     data_            = nullptr;
+    size_t size_            = 0;
+    size_t alloc_bytes_     = 0;
+    bool   numa_allocated_  = false;
 };
 
 

@@ -74,3 +74,14 @@ target_include_directories(bench_disruptor PRIVATE
 )
 
 target_link_libraries(bench_disruptor PRIVATE shared_protocol pthread rt)
+
+# NUMA locality benchmark: local vs remote memory access latency
+add_executable(bench_numa_locality
+    bench_numa_locality.cpp
+)
+
+target_include_directories(bench_numa_locality PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared_protocol/include
+)
+
+target_link_libraries(bench_numa_locality PRIVATE shared_protocol pthread)
