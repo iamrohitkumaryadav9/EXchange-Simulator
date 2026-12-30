@@ -96,6 +96,22 @@ public:
         reject(c, Reason::InvalidField, sink);
     }
 
+    // The report that tells a client its command was refused.
+    [[nodiscard]] static ExecReport rejection(const Command& c, Reason why) noexcept {
+        ExecReport r;
+        r.client_order_id = c.client_order_id;
+        r.order_id = c.order_id;
+        r.timestamp_ns = c.timestamp_ns;
+        r.price = c.price;
+        r.account = c.account;
+        r.symbol = c.symbol;
+        r.quantity = c.quantity;
+        r.exec_type = ExecType::Rejected;
+        r.side = c.side;
+        r.reason = why;
+        return r;
+    }
+
     [[nodiscard]] const OrderBook* book(uint32_t symbol) const noexcept {
         return symbol < books_.size() ? books_[symbol].get() : nullptr;
     }
@@ -230,18 +246,7 @@ private:
 
     template <typename Sink>
     void reject(const Command& c, Reason why, Sink& sink) {
-        ExecReport r;
-        r.client_order_id = c.client_order_id;
-        r.order_id = c.order_id;
-        r.timestamp_ns = c.timestamp_ns;
-        r.price = c.price;
-        r.account = c.account;
-        r.symbol = c.symbol;
-        r.quantity = c.quantity;
-        r.exec_type = ExecType::Rejected;
-        r.side = c.side;
-        r.reason = why;
-        sink.report(r);
+        sink.report(rejection(c, why));
     }
 
     static bool known_enums(const Command& c) noexcept {
