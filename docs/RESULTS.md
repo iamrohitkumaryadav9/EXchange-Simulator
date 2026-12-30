@@ -31,8 +31,8 @@ commit `424e4e5`, through [this adapter](../bench/public_benchmark/adapter.cpp).
 QuantCup and Liquibook are two well-known open-source engines that the benchmark uses as
 baselines. The numbers published by the benchmark itself come from a different CPU, so they cannot
 be compared with this table. The benchmark covers the order book only: no network, journal or risk
-checks. The harness marked some QuantCup runs invalid on this machine, so read that column as a
-rough guide.
+checks. In the first three rows the harness marks QuantCup's speed runs invalid: its answers are
+correct, but its best-price lookup is slow enough to disturb the timing. Read those as rough values.
 
 ```bash
 bench/public_benchmark/run.sh /tmp/work 30
