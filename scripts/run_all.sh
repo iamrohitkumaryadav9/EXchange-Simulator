@@ -7,7 +7,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/../build"
 
-ENGINE_SOCK="/tmp/exchange_engine.sock"
 GATEWAY_PORT=9001
 MCAST_GROUP="239.1.1.1"
 MCAST_PORT=9002
@@ -22,7 +21,6 @@ RST='\033[0m'
 cleanup() {
     echo -e "\n${YLW}Shutting down all components...${RST}"
     kill $ENGINE_PID $GATEWAY_PID $MDP_PID $CLIENT_PID 2>/dev/null || true
-    rm -f "$ENGINE_SOCK"
     echo -e "${GRN}Done.${RST}"
 }
 trap cleanup EXIT
@@ -39,13 +37,13 @@ done
 
 # 1. Start Matching Engine
 echo -e "${GRN}[1/4] Starting Matching Engine...${RST}"
-"${BUILD_DIR}/matching_engine/matching_engine" "$ENGINE_SOCK" &
+"${BUILD_DIR}/matching_engine/matching_engine" &
 ENGINE_PID=$!
 sleep 0.5
 
 # 2. Start Order Gateway
 echo -e "${GRN}[2/4] Starting Order Gateway on port ${GATEWAY_PORT}...${RST}"
-"${BUILD_DIR}/order_gateway/order_gateway" "$GATEWAY_PORT" "$ENGINE_SOCK" &
+"${BUILD_DIR}/order_gateway/order_gateway" "$GATEWAY_PORT" &
 GATEWAY_PID=$!
 sleep 0.3
 
@@ -57,7 +55,7 @@ sleep 0.2
 
 # 4. Start Trader Client
 echo -e "${GRN}[4/4] Starting Trader Client (1000 orders)...${RST}"
-"${BUILD_DIR}/trader_client/trader_client" 1 127.0.0.1 "$GATEWAY_PORT" 1000 1 &
+"${BUILD_DIR}/trader_client/trader_client" --gateway-port "$GATEWAY_PORT" --traders 1 --orders 1000 &
 CLIENT_PID=$!
 
 echo -e "${CYN}All components running. Press Ctrl+C to stop.${RST}"

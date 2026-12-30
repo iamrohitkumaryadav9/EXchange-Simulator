@@ -1,4 +1,7 @@
 # ─── Tests ───────────────────────────────────────────────────────────────────
+# The tests use assert(). Release defines NDEBUG, which would compile every check
+# out, so undefine it for this directory.
+add_compile_options(-UNDEBUG)
 
 # ─── Unit test for SPSC queue ────────────────────────────────────────────────
 add_executable(test_spsc_queue
@@ -89,3 +92,4 @@ target_include_directories(test_disruptor_pipeline PRIVATE
     ${CMAKE_SOURCE_DIR}/matching_engine/include
 )
 target_link_libraries(test_disruptor_pipeline PRIVATE shared_protocol pthread rt)
+add_test(NAME test_disruptor_pipeline COMMAND test_disruptor_pipeline)

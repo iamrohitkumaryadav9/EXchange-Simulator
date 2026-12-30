@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gcc-release,    cc: gcc,   cxx: g++,     args: "-DCMAKE_BUILD_TYPE=Release" }
+          - { name: clang-release,  cc: clang, cxx: clang++, args: "-DCMAKE_BUILD_TYPE=Release" }
+          - { name: gcc-asan-ubsan, cc: gcc,   cxx: g++,     args: "-DCMAKE_BUILD_TYPE=Debug -DEXSIM_SANITIZE=address,undefined" }
+          - { name: gcc-tsan,       cc: gcc,   cxx: g++,     args: "-DCMAKE_BUILD_TYPE=Debug -DEXSIM_SANITIZE=thread" }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      # Newer kernels randomise more address bits than ThreadSanitizer accepts.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake -S . -B build ${{ matrix.args }}
+      - run: cmake --build build -j"$(nproc)"
+      - run: ctest --test-dir build --output-on-failure --timeout 300

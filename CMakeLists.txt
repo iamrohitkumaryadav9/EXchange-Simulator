@@ -25,7 +25,14 @@ add_compile_options(
 
 # ─── Release optimizations ──────────────────────────────────────────────────
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -DNDEBUG")
-set(CMAKE_CXX_FLAGS_DEBUG   "-O0 -g -fsanitize=address,undefined")
+set(CMAKE_CXX_FLAGS_DEBUG   "-O1 -g")
+
+# -DEXSIM_SANITIZE=address,undefined or -DEXSIM_SANITIZE=thread
+set(EXSIM_SANITIZE "" CACHE STRING "Sanitizers to build with")
+if(EXSIM_SANITIZE)
+    add_compile_options(-fsanitize=${EXSIM_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=${EXSIM_SANITIZE})
+endif()
 
 # ─── Subdirectories (dependency order) ──────────────────────────────────────
 add_subdirectory(shared_protocol)     # Header-only library (no deps)

@@ -223,8 +223,8 @@ void test_ioc_order() {
     assert(res.fills[0].quantity == 5);
     assert(res.exchange_order_id == NULL_ORDER_IDX); // Not rested
 
-    // IOC with no match: should not rest
-    auto res2 = book.add_order(3, 50'00000000LL, 10, Side::SELL, OrderType::LIMIT, TimeInForce::IOC);
+    // IOC with no match: priced above the remaining bid, so it must not trade or rest
+    auto res2 = book.add_order(3, 101'00000000LL, 10, Side::SELL, OrderType::LIMIT, TimeInForce::IOC);
     assert(res2.num_fills == 0);
     assert(res2.exchange_order_id == NULL_ORDER_IDX);
     assert(!book.best_ask().has_value()); // Nothing rested on sell side
