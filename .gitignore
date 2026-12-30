@@ -1,18 +1,7 @@
-# Build
-build/
-cmake-build-*/
-*.o
-*.a
-*.so
-*.dylib
-
-# IDE
-.idea/
+/build*/
+.cache/
 .vscode/
-*.swp
-*.swo
-*~
-
-# OS
-.DS_Store
-Thumbs.db
+.idea/
+compile_commands.json
+/journal/
+__pycache__/
